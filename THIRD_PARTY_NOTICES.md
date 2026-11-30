@@ -41,8 +41,8 @@ dependency is distributed.
 
 The direct, build-only JavaScript dependencies are `@tailwindcss/cli` 4.3.5,
 `@tailwindcss/forms` 0.5.11, `@fontsource/jura` 5.3.0 (`OFL-1.1`, see
-below), `@vitest/coverage-v8` 5.1.0, `jsdom` 31.0.0,
-and `vitest` 5.1.0. Each declares the `MIT` license. The browser-coverage
+below), `@vitest/coverage-v8` 5.1.1, `jsdom` 31.0.1,
+and `vitest` 5.1.1. Each declares the `MIT` license. The browser-coverage
 pipeline directly uses `istanbul-lib-coverage` 3.2.2,
 `istanbul-lib-instrument` 6.0.3, `istanbul-lib-report` 3.0.1, and
 `istanbul-reports` 3.2.0; each declares `BSD-3-Clause`. Exact transitive
