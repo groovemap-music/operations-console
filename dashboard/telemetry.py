@@ -33,6 +33,7 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any
 
 from common import get_meter, get_tracer
+from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 from common.telemetry import provider_generation, tracer_provider
 from opentelemetry.context import Context
 from opentelemetry.metrics import CallbackOptions, Observation
@@ -82,6 +83,9 @@ def _build_instruments() -> dict[str, Any]:
             POLL_DURATION,
             unit="s",
             description="Duration of a status poll against one service, RabbitMQ, Neo4j, or PostgreSQL.",
+            # Seconds-scale, shared with the runtime's duration histograms. The SDK's default boundaries suit
+            # milliseconds and would leave the history percentiles nothing to interpolate between.
+            explicit_bucket_boundaries_advisory=list(SECONDS_DURATION_BUCKETS),
         ),
     }
 

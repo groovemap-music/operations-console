@@ -533,7 +533,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.143.2" },
-    { name = "groovemap-runtime", extras = ["neo4j", "otel", "otel-http", "postgres"], git = "https://github.com/groovemap-music/python-libraries.git?rev=6d0425f908e01a446b040e2993045e2afe30460e" },
+    { name = "groovemap-runtime", extras = ["neo4j", "otel", "otel-http", "postgres"], git = "https://github.com/groovemap-music/python-libraries.git?rev=c440b6f8c23850ab20eb2851d4603cb63a58ce91" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "neo4j-rust-ext", specifier = ">=6.4.1.0" },
     { name = "orjson", specifier = ">=3.13.0" },
@@ -567,7 +567,7 @@ dev = [
 [[package]]
 name = "groovemap-runtime"
 version = "0.1.0"
-source = { git = "https://github.com/groovemap-music/python-libraries.git?rev=6d0425f908e01a446b040e2993045e2afe30460e#6d0425f908e01a446b040e2993045e2afe30460e" }
+source = { git = "https://github.com/groovemap-music/python-libraries.git?rev=c440b6f8c23850ab20eb2851d4603cb63a58ce91#c440b6f8c23850ab20eb2851d4603cb63a58ce91" }
 dependencies = [
     { name = "orjson" },
     { name = "structlog" },
