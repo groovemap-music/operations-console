@@ -9,6 +9,7 @@ ROOT = Path(__file__).parent.parent
 DOCKERFILE = (ROOT / "Dockerfile").read_text()
 BUILD_SCRIPT = (ROOT / "scripts" / "build-image.sh").read_text()
 DOCKERIGNORE = (ROOT / ".dockerignore").read_text()
+RUNTIME_WHEEL_SCRIPT = (ROOT / "scripts" / "prepare-runtime-wheel.sh").read_text()
 SENSITIVE_ENV = re.compile(r"(?:PASSWORD|USERNAME|SECRET|TOKEN|CREDENTIAL|PRIVATE_KEY)(?:$|_)")
 
 
@@ -53,6 +54,11 @@ def test_runtime_dependencies_come_from_locked_build_artifacts() -> None:
     assert "fastapi==" not in DOCKERFILE
     assert "dist/*" in DOCKERIGNORE
     assert "!dist/*.whl" in DOCKERIGNORE
+
+
+def test_image_runtime_wheel_follows_the_locked_pin() -> None:
+    assert '["tool"]["uv"]["sources"]["groovemap-runtime"]["rev"]' in RUNTIME_WHEEL_SCRIPT
+    assert not re.search(r"\b[0-9a-f]{40}\b", RUNTIME_WHEEL_SCRIPT)
 
 
 def test_runtime_user_is_numeric_and_non_root() -> None:
