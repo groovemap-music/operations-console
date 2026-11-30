@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-expected="455523ec388fdb9862d7aca65d9434aa7073dcb5"
+# The image installs the wheel built here instead of the locked source, so its revision is
+# read from the pin in pyproject.toml and can never drift from what uv.lock resolves.
+expected="$(uv run --no-project --python 3.14 python -c '
+import tomllib
+with open("pyproject.toml", "rb") as source:
+    print(tomllib.load(source)["tool"]["uv"]["sources"]["groovemap-runtime"]["rev"])
+')"
 runtime_repo="${GROOVEMAP_RUNTIME_REPO:-../python-libraries}"
 runtime_checkout=
 

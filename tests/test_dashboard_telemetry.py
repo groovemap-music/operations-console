@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from common import instrument_httpx, telemetry
+from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 from fastapi.testclient import TestClient
 from opentelemetry import trace
 from opentelemetry.sdk.metrics import MeterProvider as SdkMeterProvider
@@ -111,6 +112,15 @@ def test_poll_duration_records_target_and_outcome(collector: Collector) -> None:
     assert {"target": "neo4j", "outcome": "success"} in attrs
     assert {"target": "postgres", "outcome": "success"} in attrs
     assert {"target": "loop", "outcome": "success"} in attrs
+
+
+def test_poll_duration_buckets_resolve_sub_second_polls(collector: Collector) -> None:
+    """The default boundaries (0, 5, 10, ...) suit milliseconds; in seconds they hide every normal poll in one bucket."""
+    console_telemetry.record_poll_duration(console_telemetry.POLL_TARGET_NEO4J, console_telemetry.POLL_OUTCOME_SUCCESS, 0.03)
+
+    (point,) = collector.points(console_telemetry.POLL_DURATION)
+    assert tuple(point.explicit_bounds) == SECONDS_DURATION_BUCKETS
+    assert point.explicit_bounds[list(point.bucket_counts).index(1)] == 0.05
 
 
 def test_recording_without_a_configured_provider_never_raises() -> None:
