@@ -19,6 +19,8 @@ The console exports OpenTelemetry metrics and traces through `groovemap-runtime`
 
 HTTP server and client metrics (`http.server.request.duration`, `http.client.request.duration`) are emitted automatically once the `otel-http` extra is installed. The console additionally records `groovemap.console.websocket.connections` (an up-down counter of active WebSocket clients) and `groovemap.console.poll.duration` (a histogram, keyed by `target` — a polled service key, `rabbitmq`, `neo4j`, `postgres`, or `loop` for the 2-second collection loop itself — and `outcome`).
 
+The poll histogram records seconds and declares the same bucket boundaries as the runtime's duration histograms (`common.runtime_metrics.SECONDS_DURATION_BUCKETS`, 0.1 ms to 60 s). That covers the library's `db.client.operation.duration`, `messaging.client.operation.duration` and `db.client.connection.wait_time`. The System Health percentiles read the series by `le` without naming any boundary, so a boundary change needs no query change. Series recorded before the console declared these boundaries used the SDK's millisecond-scale defaults, which put every poll under five seconds in one bucket, so poll percentiles computed over those samples are not meaningful.
+
 ## Neo4j gauges
 
 Neo4j Community serves no Prometheus endpoint, so the console — which already holds a driver and already polls every target — is the program's observer for the graph store. It registers five observable gauges, read through the same driver on the metric reader's schedule and entirely separate from the two-second health poll:
