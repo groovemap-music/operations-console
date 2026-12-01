@@ -83,7 +83,11 @@ brand:
 brand-promote:
     bash scripts/promote-brand.sh
 
-image: build prepare-runtime-wheel
+# Stage every build-context input the Dockerfile copies. The multi-platform release jobs run
+# only `setup` and this recipe before building, never `release-dry-run`.
+prepare-image: build prepare-runtime-wheel
+
+image: prepare-image
     bash scripts/build-image.sh
     docker run --rm --entrypoint /app/.venv/bin/python operations-console:local -c 'import dashboard.dashboard'
     test "$(docker run --rm --entrypoint /usr/bin/id operations-console:local -u):$(docker run --rm --entrypoint /usr/bin/id operations-console:local -g)" = "1000:1000"

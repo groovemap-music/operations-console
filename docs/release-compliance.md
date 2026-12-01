@@ -13,7 +13,7 @@ the hosted secret-scanning job. The internal `web-dependencies` prerequisite ins
 dependencies once when JavaScript tests and the web build run in the same invocation.
 
 `just coverage` emits both `coverage.xml` and `coverage/javascript/lcov.info`. `just image`
-builds and inspects the local OCI image. `just audit` performs the network-backed Python and
+builds and inspects the local OCI image for the host's native platform. `just audit` performs the network-backed Python and
 JavaScript vulnerability audits.
 
 `just e2e` instruments browser JavaScript with Istanbul, runs Chromium, Firefox, WebKit, iPhone 15, and iPad generation 11 projects, captures per-project raw coverage and LCOV, and always restores the original JavaScript. A restoration guard is active before the first source is changed, including when a later source is unavailable. Failed or crashed pages independently attempt coverage, screenshot, trace, and video finalization; one diagnostic failure cannot skip the remaining cleanup. The shared workflow retains both coverage and failure evidence even when validation fails.
@@ -22,7 +22,7 @@ JavaScript vulnerability audits.
 
 The thin CI and release callers pin `groovemap-music/automation`: CI at
 `dbf22ed83d486e9484fc8c6385c7c3e5995700e4` and release at
-`833cb464507678c38ab78bd4718ce697399463e9`. CI runs for pushes to `main`, ordinary and
+`63ea12036e3200aaf25c4816499f921ceeb76ffb`. CI runs for pushes to `main`, ordinary and
 Dependabot-authored pull requests, manual dispatches, and two weekly full/security schedules.
 There is one required job graph for every pull request; no actor-specific skip or reduced
 fallback exists. The hosted E2E lifecycle remains split into `e2e-setup`, `e2e-instrument`,
@@ -35,9 +35,13 @@ credential is required. `CODECOV_TOKEN` remains explicitly mapped and uploads fa
 the release caller passes no inherited secrets. Dependabot-authored pull requests use the same
 complete required graph as every other pull request.
 
-The release caller retains the supported `prepare-image-command: just prepare-runtime-wheel`
-interface so the pinned public runtime wheel is staged in the local image context. For local
-builds, `GROOVEMAP_RUNTIME_REPO` remains an optional override for an explicit clean checkout at
+The release caller publishes `ghcr.io/groovemap-music/operations-console` as a multi-platform
+index with `platforms: linux/amd64,linux/arm64`; each platform builds on a native runner. Those
+platform jobs run only `just setup` and the image preparation command, never `release-dry-run`, so
+`prepare-image-command: just prepare-image` must stage every input the Dockerfile copies from the
+build context: the console wheel with its generated stylesheet, the pinned public runtime wheel,
+and the hash-locked requirements. `just image` depends on the same recipe. For local builds,
+`GROOVEMAP_RUNTIME_REPO` remains an optional override for an explicit clean checkout at
 that revision; without it, the preparation script uses a matching adjacent checkout or creates a
 temporary checkout from the public source.
 
