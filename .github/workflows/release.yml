@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   release:
-    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@833cb464507678c38ab78bd4718ce697399463e9
+    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@63ea12036e3200aaf25c4816499f921ceeb76ffb
     with:
       repository-name: operations-console
       setup-command: just setup
@@ -23,4 +23,5 @@ jobs:
         dist/*.tar.gz
         dist/provenance.json
       publish-image: true
-      prepare-image-command: just prepare-runtime-wheel
+      platforms: linux/amd64,linux/arm64
+      prepare-image-command: just prepare-image
