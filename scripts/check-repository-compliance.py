@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 AUTOMATION_CI_REVISION = "dbf22ed83d486e9484fc8c6385c7c3e5995700e4"
-AUTOMATION_RELEASE_REVISION = "833cb464507678c38ab78bd4718ce697399463e9"
+AUTOMATION_RELEASE_REVISION = "63ea12036e3200aaf25c4816499f921ceeb76ffb"
 PYTHON_LIBRARIES_REVISION = "c440b6f8c23850ab20eb2851d4603cb63a58ce91"
 E2E_PROJECTS = {"chromium", "firefox", "webkit", "iphone", "ipad"}
 COVERAGE_FILES = (
@@ -87,6 +87,8 @@ for required_input in (
     "repository-name: operations-console",
     "release-command: just release-dry-run",
     "publish-image: true",
+    "platforms: linux/amd64,linux/arm64",
+    "prepare-image-command: just prepare-image",
 ):
     assert required_input in release
 assert "secrets: inherit" not in release
@@ -108,7 +110,7 @@ release_compliance = (ROOT / "docs/release-compliance.md").read_text()
 release_compliance_prose = " ".join(release_compliance.split())
 assert "**Public-library cutover: complete.**" in release_compliance
 assert "no first-party repository credential is required" in release_compliance_prose
-assert "prepare-image-command: just prepare-runtime-wheel" in release_compliance
+assert "prepare-image-command: just prepare-image" in release_compliance
 assert "`GROOVEMAP_RUNTIME_REPO` remains an optional override" in release_compliance
 for retired_credential in ("GROOVEMAP_CI_APP_CLIENT_ID", "GROOVEMAP_CI_APP_PRIVATE_KEY"):
     assert retired_credential not in release_compliance
@@ -127,6 +129,8 @@ justfile = (ROOT / "Justfile").read_text()
 assert "uv run playwright install --with-deps chromium firefox webkit" in justfile
 assert not re.search(r"(?m)^[ \t]+python\b", justfile), "Justfile recipe invokes bare python; use 'uv run python' instead"
 assert re.search(r"(?m)^secret-scan:\s*$", justfile)
+assert re.search(r"(?m)^prepare-image: build prepare-runtime-wheel$", justfile)
+assert re.search(r"(?m)^image: prepare-image$", justfile)
 assert re.search(r"(?m)^check:.*\bsecret-scan\b", justfile)
 assert re.search(r"(?m)^check:.*\bjs-test\b", justfile)
 assert justfile.count("gitleaks git --redact --no-banner") == 1

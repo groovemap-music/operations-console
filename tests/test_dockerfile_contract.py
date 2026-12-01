@@ -10,6 +10,8 @@ DOCKERFILE = (ROOT / "Dockerfile").read_text()
 BUILD_SCRIPT = (ROOT / "scripts" / "build-image.sh").read_text()
 DOCKERIGNORE = (ROOT / ".dockerignore").read_text()
 RUNTIME_WHEEL_SCRIPT = (ROOT / "scripts" / "prepare-runtime-wheel.sh").read_text()
+JUSTFILE = (ROOT / "Justfile").read_text()
+RELEASE_WORKFLOW = (ROOT / ".github" / "workflows" / "release.yml").read_text()
 SENSITIVE_ENV = re.compile(r"(?:PASSWORD|USERNAME|SECRET|TOKEN|CREDENTIAL|PRIVATE_KEY)(?:$|_)")
 
 
@@ -78,3 +80,22 @@ def test_image_does_not_persist_credential_placeholders() -> None:
         if instruction.startswith("ENV "):
             keys = (assignment.split("=", 1)[0] for assignment in shlex.split(instruction.removeprefix("ENV ")))
             assert not [key for key in keys if SENSITIVE_ENV.search(key)]
+
+
+def test_release_platform_jobs_stage_every_build_context_input() -> None:
+    # The reusable release's per-platform jobs run only setup and prepare-image-command before
+    # building, so that recipe must produce every file copied from the build context.
+    context_sources = {
+        source
+        for line in _instructions()
+        if line.startswith("COPY ") and "--from=" not in line
+        for source in [argument for argument in line.split()[1:] if not argument.startswith("--")][:-1]
+    }
+    # `build` produces the console wheel; `prepare-runtime-wheel` produces both .build inputs.
+    assert context_sources == {
+        ".build/runtime/*.whl",
+        ".build/requirements.txt",
+        "dist/groovemap_operations_console-*.whl",
+    }
+    assert re.search(r"(?m)^prepare-image: build prepare-runtime-wheel$", JUSTFILE)
+    assert "prepare-image-command: just prepare-image\n" in RELEASE_WORKFLOW
