@@ -3,6 +3,20 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.5.0 (2026-12-01)
+
+### Release notes
+
+This release publishes `ghcr.io/groovemap-music/operations-console` as one multi-platform image index covering linux/amd64 and linux/arm64. Operators should pin the index digest rather than a per-platform digest, so both architectures resolve from a single reference.
+
+### Fix
+
+- **build**: keep buildx discoverable in the isolated docker config
+- **telemetry**: give the poll duration histogram seconds-scale buckets
+- **image**: build the runtime wheel from the pinned revision
+- **ci**: bound the unpatched frontend tooling advisory exception (#33)
+- **ci**: bound the unpatched frontend tooling advisory exception
+
 ## v0.4.0 (2026-11-09)
 
 ### Release notes

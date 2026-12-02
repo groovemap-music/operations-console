@@ -22,7 +22,7 @@ JavaScript vulnerability audits.
 
 The thin CI and release callers pin `groovemap-music/automation`: CI at
 `dbf22ed83d486e9484fc8c6385c7c3e5995700e4` and release at
-`63ea12036e3200aaf25c4816499f921ceeb76ffb`. CI runs for pushes to `main`, ordinary and
+`d55ef787d397054b781473162aa6d475a9f376d9`. CI runs for pushes to `main`, ordinary and
 Dependabot-authored pull requests, manual dispatches, and two weekly full/security schedules.
 There is one required job graph for every pull request; no actor-specific skip or reduced
 fallback exists. The hosted E2E lifecycle remains split into `e2e-setup`, `e2e-instrument`,
