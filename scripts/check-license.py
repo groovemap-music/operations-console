@@ -75,6 +75,9 @@ assert "does not grant trademark rights" in dependency_notices
 
 js_license_overrides = {
     "@fontsource/jura": "OFL-1.1",
+    "@fontsource/material-symbols-outlined": "OFL-1.1",
+    "@fontsource-variable/inter": "OFL-1.1",
+    "@fontsource-variable/jetbrains-mono": "OFL-1.1",
     "istanbul-lib-coverage": "BSD-3-Clause",
     "istanbul-lib-instrument": "BSD-3-Clause",
     "istanbul-lib-report": "BSD-3-Clause",
