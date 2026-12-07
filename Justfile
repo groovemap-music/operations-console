@@ -13,6 +13,7 @@ source-check:
     uvx --from ruff==0.16.6 ruff check .
     uv run python scripts/check-contracts.py
     uv run python scripts/check-brand.py
+    uv run python scripts/vendor-assets.py --check
     uv run python scripts/check-repository-compliance.py
     uv run python scripts/check-docs.py
 
@@ -113,6 +114,10 @@ brand:
 
 brand-promote:
     bash scripts/promote-brand.sh
+
+# Re-copy the page's third-party browser assets from the pinned npm packages into dashboard/static/vendor/.
+vendor: web-dependencies
+    uv run python scripts/vendor-assets.py
 
 # Stage every build-context input the Dockerfile copies. The multi-platform release jobs run
 # only `setup` and this recipe before building, never `release-dry-run`.

@@ -8,6 +8,7 @@ export default defineConfig({
         coverage: {
             provider: 'v8',
             include: ['dashboard/static/**/*.js'],
+            exclude: ['dashboard/static/vendor/**'],
             reporter: ['text', 'json', 'lcov'],
             reportsDirectory: 'coverage',
         },

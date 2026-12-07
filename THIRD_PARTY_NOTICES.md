@@ -42,7 +42,12 @@ dependency is distributed.
 The direct, build-only JavaScript dependencies are `@tailwindcss/cli` 4.3.5,
 `@tailwindcss/forms` 0.5.11, `@fontsource/jura` 5.3.0 (`OFL-1.1`, see
 below), `@vitest/coverage-v8` 5.1.2, `jsdom` 31.0.1,
-and `vitest` 5.1.2. Each declares the `MIT` license. The browser-coverage
+and `vitest` 5.1.2. Each declares the `MIT` license. The packages whose files
+the console page loads, `chart.js` 4.4.8, `luxon` 3.5.0,
+`chartjs-adapter-luxon` 1.3.1 (`MIT`), `@fontsource-variable/inter` 5.3.1,
+`@fontsource-variable/jetbrains-mono` 5.3.1 and
+`@fontsource/material-symbols-outlined` 5.3.12 (`OFL-1.1`), are also locked
+there and are shipped as described under "Vendored browser libraries and fonts". The browser-coverage
 pipeline directly uses `istanbul-lib-coverage` 3.2.2,
 `istanbul-lib-instrument` 6.0.3, `istanbul-lib-report` 3.0.1, and
 `istanbul-reports` 3.2.0; each declares `BSD-3-Clause`. Exact transitive
@@ -68,6 +73,28 @@ Font License 1.1 (`OFL-1.1`). The two Latin woff2 files, the license text
 (`license.txt`), and their SHA-256 digests live in `dashboard/static/fonts/`
 and are verified by `scripts/check-brand.py`. The font is shipped unmodified and
 not sold by itself; the license text must accompany any redistribution.
+
+## Vendored browser libraries and fonts
+
+The console page loads no file from another host. Its chart and date libraries
+and its interface fonts are copied unmodified from the npm packages above into
+`dashboard/static/vendor/` by `scripts/vendor-assets.py`, which also records
+each file's package, version, path and SHA-256 digest in
+`dashboard/static/vendor/source.json`; `just source-check` fails if the copies
+drift from the locked packages. Each package's license text ships beside its
+files:
+
+- Chart.js 4.4.8 (`chart.umd.js`, which bundles `@kurkle/color` 0.3.2), Luxon
+  3.5.0 (`luxon.min.js`) and chartjs-adapter-luxon 1.3.1
+  (`chartjs-adapter-luxon.umd.min.js`) are licensed under the `MIT` license
+  (`chart.js-LICENSE.md`, `luxon-LICENSE.md`, `chartjs-adapter-luxon-LICENSE.md`).
+- The Inter and JetBrains Mono variable fonts (upright, every subset the
+  packages provide) and the Material Symbols Outlined weight-400 Latin font are
+  licensed under the SIL Open Font License 1.1 (`OFL-1.1`; `inter-LICENSE.txt`,
+  `jetbrains-mono-LICENSE.txt`, `material-symbols-outlined-LICENSE.txt`).
+  `fonts.css` is the packages' own `@font-face` rules with only the file URLs
+  and family names changed. The fonts are not sold by themselves, and the
+  license texts must accompany any redistribution.
 
 ## First-party names and marks
 
