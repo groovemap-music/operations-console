@@ -3,6 +3,16 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.5.1 (2026-12-07)
+
+### Release notes
+
+The console now serves its chart libraries and fonts from its own image instead of loading them from third-party CDNs, so the pages work without outside requests for those assets. No configuration change is needed. Build tooling moves to uv 0.13.7, and this release includes dependency updates. This release publishes `ghcr.io/groovemap-music/operations-console` as one multi-platform image index covering linux/amd64 and linux/arm64. Operators should pin the index digest rather than a per-platform digest, so both architectures resolve from a single reference.
+
+### Fix
+
+- **console**: serve chart libraries and fonts from the console, not CDNs
+
 ## v0.5.0 (2026-12-01)
 
 ### Release notes
