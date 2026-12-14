@@ -18,8 +18,8 @@ participating copyright holders; it does not change any third-party license.
 
 - `certifi` 2026.10.19 is licensed under `MPL-2.0` and is included through HTTP
   clients. Source: <https://github.com/certifi/python-certifi>.
-- `orjson` 3.13.0 declares `MPL-2.0 AND (Apache-2.0 OR MIT)` and is a direct
-  runtime dependency. Source: <https://github.com/ijl/orjson>.
+- `meteorjson` 3.13.0 declares `MPL-2.0 AND (Apache-2.0 OR MIT)` and is a direct
+  runtime dependency. Source: <https://github.com/trailofbits/meteorjson>.
 - `psycopg` 3.3.5 and `psycopg-binary` 3.3.5 are licensed under
   `LGPL-3.0-only` and provide PostgreSQL access. Source:
   <https://github.com/psycopg/psycopg>.
@@ -101,3 +101,4 @@ files:
 The GrooveMap name, logos, and other first-party brand assets are governed by
 the public `groovemap-music/design` repository's trademark-use policy. The
 software's `AGPL-3.0-only` license does not grant trademark rights.
+
