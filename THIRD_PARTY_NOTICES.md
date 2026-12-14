@@ -102,4 +102,3 @@ The GrooveMap name, logos, and other first-party brand assets are governed by
 the public `groovemap-music/design` repository's trademark-use policy. The
 software's `AGPL-3.0-only` license does not grant trademark rights.
 
-The `meteorjson-orjson` 0.1.0 compatibility package declares `MPL-2.0` and redirects legacy `orjson` imports in the contract-pinned runtime to the patched codec. Source and license: <https://github.com/trailofbits/meteorjson>. The vulnerable upstream distribution is excluded from the lock and installation. Trail of Bits maintains this compatibility bridge through May 31, 2027.
