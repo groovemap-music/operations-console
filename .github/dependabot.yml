@@ -7,6 +7,8 @@ updates:
       day: monday
     labels: [dependencies, github-actions]
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
     groups:
       actions-security:
         applies-to: security-updates
@@ -37,6 +39,8 @@ updates:
       day: monday
     labels: [dependencies, docker]
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
     groups:
       docker-security:
         applies-to: security-updates
@@ -51,6 +55,8 @@ updates:
       day: monday
     labels: [dependencies, javascript]
     open-pull-requests-limit: 10
+    cooldown:
+      default-days: 7
     groups:
       npm-security:
         applies-to: security-updates
