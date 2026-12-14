@@ -40,10 +40,10 @@ dependency is distributed.
 ## JavaScript build and test dependencies
 
 The direct, build-only JavaScript dependencies are `@tailwindcss/cli` 4.3.5,
-`@tailwindcss/forms` 0.5.11, `@fontsource/jura` 5.3.0 (`OFL-1.1`, see
-below), `@vitest/coverage-v8` 5.1.2, `jsdom` 31.0.1,
+`@tailwindcss/forms` 0.5.11, `@fontsource/jura` 5.3.1 (`OFL-1.1`, see
+below), `@vitest/coverage-v8` 5.1.2, `jsdom` 31.2.0,
 and `vitest` 5.1.2. Each declares the `MIT` license. The packages whose files
-the console page loads, `chart.js` 4.4.8, `luxon` 3.5.0,
+the console page loads, `chart.js` 4.6.3, `luxon` 3.7.2,
 `chartjs-adapter-luxon` 1.3.1 (`MIT`), `@fontsource-variable/inter` 5.3.1,
 `@fontsource-variable/jetbrains-mono` 5.3.1 and
 `@fontsource/material-symbols-outlined` 5.3.12 (`OFL-1.1`), are also locked
@@ -67,7 +67,7 @@ and upstream NOTICE material as required.
 ## Vendored fonts
 
 The console self-hosts the Jura typeface, used for the wordmark and tagline,
-from `@fontsource/jura` 5.3.0 (upstream <https://github.com/ossobuffo/jura>).
+from `@fontsource/jura` 5.3.1 (upstream <https://github.com/ossobuffo/jura>).
 Jura is copyright 2019 The Jura Project Authors and licensed under the SIL Open
 Font License 1.1 (`OFL-1.1`). The two Latin woff2 files, the license text
 (`license.txt`), and their SHA-256 digests live in `dashboard/static/fonts/`
@@ -84,8 +84,8 @@ each file's package, version, path and SHA-256 digest in
 drift from the locked packages. Each package's license text ships beside its
 files:
 
-- Chart.js 4.4.8 (`chart.umd.js`, which bundles `@kurkle/color` 0.3.2), Luxon
-  3.5.0 (`luxon.min.js`) and chartjs-adapter-luxon 1.3.1
+- Chart.js 4.6.3 (`chart.umd.js`, which bundles `@kurkle/color` 0.3.2), Luxon
+  3.7.2 (`luxon.min.js`) and chartjs-adapter-luxon 1.3.1
   (`chartjs-adapter-luxon.umd.min.js`) are licensed under the `MIT` license
   (`chart.js-LICENSE.md`, `luxon-LICENSE.md`, `chartjs-adapter-luxon-LICENSE.md`).
 - The Inter and JetBrains Mono variable fonts (upright, every subset the
