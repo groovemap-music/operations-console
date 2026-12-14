@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import orjson
+import meteorjson as orjson
 import uvicorn
 from common import (
     AsyncResilientNeo4jDriver,
