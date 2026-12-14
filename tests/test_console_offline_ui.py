@@ -9,6 +9,8 @@ an unreachable internet cannot delay or break it.
 """
 # mypy: disable-error-code="no-untyped-def"
 
+import json
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -18,6 +20,7 @@ from tests.e2e_console import sign_in
 
 
 LOCAL_HOSTS = {"localhost", "127.0.0.1"}
+BROWSER_PACKAGES = json.loads((Path(__file__).resolve().parents[1] / "package.json").read_text())["devDependencies"]
 
 
 @pytest.mark.e2e
@@ -43,5 +46,5 @@ class TestConsoleWithoutTheInternet:
         assert (
             page.evaluate("() => { try { return new Chart._adapters._date({ zone: 'UTC' }).format(0, 'yyyy'); } catch { return null; } }") == "1970"
         )
-        assert page.evaluate("() => Chart.version") == "4.4.8"
-        assert page.evaluate("() => luxon.VERSION") == "3.5.0"
+        assert page.evaluate("() => Chart.version") == BROWSER_PACKAGES["chart.js"]
+        assert page.evaluate("() => luxon.VERSION") == BROWSER_PACKAGES["luxon"]

@@ -96,11 +96,11 @@
         },
         "chart.umd.js": {
           "path": "dist/chart.umd.js",
-          "sha256": "e4cf4d144b222634f2e64ff707cd57b953f8de4b65b231cd5ac6bde114648e4d"
+          "sha256": "7d1d695f6f0837c5e13dbda1b4935096bd75dd5de766104b0585a41dce46a67b"
         }
       },
       "license": "MIT",
-      "version": "4.4.8"
+      "version": "4.6.3"
     },
     "chartjs-adapter-luxon": {
       "files": {
@@ -124,11 +124,11 @@
         },
         "luxon.min.js": {
           "path": "build/global/luxon.min.js",
-          "sha256": "fd365dbd60506d97604fde4080c17a9c32f28e17b741d38ca70e152e791c82ae"
+          "sha256": "516c5fea5c82bdf1fb5c472b9aafdca9cda6dc806b2c12ce9d62c2e0fc348104"
         }
       },
       "license": "MIT",
-      "version": "3.5.0"
+      "version": "3.7.2"
     }
   }
 }
