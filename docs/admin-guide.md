@@ -2,7 +2,7 @@
 
 This guide is for the operators of a running GrooveMap stack. It explains how to sign in to the
 operations console, read its live views, and use its admin actions: triggering extractions,
-purging dead-letter queues, and reviewing history and audit records. For deployment settings see
+replaying and purging dead-letter queues, and reviewing history and audit records. For deployment settings see
 [configuration](configuration.md); for how the console is built see [architecture](architecture.md).
 
 ## Quick start
@@ -17,7 +17,7 @@ purging dead-letter queues, and reviewing history and audit records. For deploym
 | --- | --- |
 | Overview | Watch queues, consumers, platform services, and run progress live. |
 | Extractions | Trigger a Discogs or MusicBrainz extraction and read the run history. |
-| DLQ Management | Inspect and purge dead-letter queues. |
+| DLQ Management | See how many messages each dead-letter queue holds, and replay or purge it. |
 | User Activity | See user and sync statistics from `catalog-api`. |
 | Storage | See storage measurements supplied by `catalog-api`, and datastore health. |
 | Queue Trends / System Health | Chart queue depth and service health over time. |
@@ -354,12 +354,36 @@ Dead-letter queues (DLQs) collect messages that consumers failed to process. Eac
 | `groovemap-musicbrainz-brainztableinator-release-groups.dlq` | `musicbrainz-sql-loader`       |
 | `groovemap-musicbrainz-brainztableinator-releases.dlq`       | `musicbrainz-sql-loader`       |
 
+Each row shows the queue's depth, read from the same live reading as the Overview (the broker is
+scraped every two seconds), and follows it as new readings arrive:
+
+| Depth shown | Meaning |
+| --- | --- |
+| `12 messages` | The queue held that many messages at the latest reading. |
+| `12 messages (not live)` | The figure is from the last reading, but no new reading has arrived for a while. |
+| `unavailable` | The last broker scrape for that pipeline failed, so the depth is not known. |
+| `not reported` | The broker answered but did not list this queue, so the depth is not known. |
+| `no reading yet` | No reading has arrived since you signed in. |
+
+When a live reading says a queue holds 0 messages, its **Replay** and **Purge** buttons are
+disabled: there is nothing to act on. An unknown or stale depth never disables them. Both confirm
+dialogs say how many messages the queue held at the last reading and when that reading was taken,
+or why the count is unknown, before anything is sent.
+
+**Replaying** moves the parked messages back to their work queue, so the consumer processes them
+again. Do this after fixing whatever made them fail (a consumer bug, a datastore outage), when the
+messages themselves are good. One Replay moves up to catalog-api's per-request limit; the result
+says how many moved and how many remain, so press Replay again while any remain. If the work queue
+no longer exists, nothing is moved. If the broker fails part-way, the result says how many moved and
+the rest stay in the DLQ. A message that fails again is dead-lettered again. Replays are recorded in
+the audit log as `dlq.replay`.
+
 **Purging** permanently deletes all messages in a DLQ. Do this when:
 
 - Messages are known-bad and will never succeed on retry
 - After fixing the root cause and retriggering an extraction
 
-Purging cannot be undone.
+Purging cannot be undone. Purges are recorded in the audit log as `dlq.purge`.
 
 DLQ names follow the promoted producer-contract pattern
 `{exchange-prefix}-{consumer}-{entity}.dlq`. The consumer keys in the queue names

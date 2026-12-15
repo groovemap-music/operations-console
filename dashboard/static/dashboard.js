@@ -717,6 +717,7 @@ class Dashboard {
         this.watchingSince = null;
         this.stale = false;
         this.renderReadingAge(0);
+        this.announceReading();
         this.alerts = null;
         this.attentionSeen = new Set();
         this.attentionCollapsed = false;
@@ -1176,6 +1177,14 @@ class Dashboard {
         this.stale = false;
         this.renderReadingAge(0);
         this.updateAttention();
+        this.announceReading();
+    }
+
+    // Hand the reading the board shows, and whether it is still live, to the rest of the console:
+    // admin.js's DLQ Management tab shows each dead-letter queue's depth from it. Sent on every
+    // reading, when the board turns stale or live again, and with no reading on sign-out.
+    announceReading() {
+        document.dispatchEvent(new CustomEvent('console:reading', { detail: { reading: this.lastReading, stale: this.stale } }));
     }
 
     // ─── Reading age: the board says how old its figures are, and when they stop being live ─────
@@ -1203,7 +1212,10 @@ class Dashboard {
         const changed = stale !== this.stale;
         this.stale = stale;
         this.renderReadingAge(age);
-        if (changed) this.updateAttention();
+        if (changed) {
+            this.updateAttention();
+            this.announceReading();
+        }
     }
 
     // The age beside the header status, and the Overview's stale state: dimmed figures under a

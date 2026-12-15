@@ -30,6 +30,7 @@ function buildDlqItems(prefixes) {
     return DLQ_CONSUMER_GROUPS.flatMap(({ source, consumer, types }) =>
         types.map(type => ({
             queue: `${prefixes[source]}-${consumer}-${type}.dlq`,
+            source,
             service: consumer,
             type,
         }))
@@ -39,6 +40,24 @@ function buildDlqItems(prefixes) {
 let DLQ_ITEMS = buildDlqItems(DLQ_SOURCE_PREFIXES);
 
 let DLQ_NAMES = DLQ_ITEMS.map(item => item.queue);
+
+// A dead-letter queue's depth in a live reading (the /api/metrics snapshot the Overview shows; a
+// pipeline's id is its source). The broker scrape is per pipeline and reports every queue under its
+// prefix, dead-letter queues included. Kinds: 'count' with `messages`; 'unavailable' when that
+// pipeline's broker scrape failed; 'unreported' when the scrape answered without this queue (or the
+// pipeline is not in the reading); 'none' before any reading has arrived.
+function dlqDepthIn(reading, source, queue) {
+    if (!reading || typeof reading !== 'object' || !reading.pipelines) return { kind: 'none' };
+    const pipeline = reading.pipelines[source];
+    if (pipeline && pipeline.queues_available === false) return { kind: 'unavailable' };
+    const found = (pipeline?.queues || []).find(q => q && q.name === queue);
+    if (!found || !Number.isFinite(found.messages)) return { kind: 'unreported' };
+    return { kind: 'count', messages: found.messages };
+}
+
+function messageCount(n) {
+    return `${Number(n).toLocaleString()} message${n === 1 ? '' : 's'}`;
+}
 
 // The admin bearer lives in an HttpOnly session cookie the console sets at sign-in, so no
 // script here can read it; the browser attaches it to every console request by itself. Every
@@ -320,6 +339,10 @@ class AdminDashboardState {
         this.eaVdPage = 1;
         this.toastHideTimer = null;
         this.toastRemoveTimer = null;
+        // The live reading dashboard.js last announced (null before the first and after sign-out),
+        // and whether it has gone stale; the DLQ Management tab reads each queue's depth from it.
+        this.dlqReading = null;
+        this.dlqReadingStale = false;
     }
 }
 
@@ -383,6 +406,8 @@ class AdminInteractions {
     bindEvents() {
         // The live Overview asks for a session check when its ticket or socket is refused.
         document.addEventListener('console:session-check', () => this.onSessionCheckRequested());
+        // Every live reading carries each dead-letter queue's depth; the DLQ rows follow it.
+        document.addEventListener('console:reading', (event) => this.onReading(event.detail));
 
         const loginBtn = document.getElementById('login-btn');
         if (loginBtn) {
@@ -970,23 +995,72 @@ class AdminExtractions extends AdminInteractions {
 
 class AdminQueues extends AdminExtractions {
 
+    // A live reading arrived (or the board went stale or live again, or the session ended).
+    onReading(detail) {
+        this.state.dlqReading = detail && detail.reading ? detail.reading : null;
+        this.state.dlqReadingStale = Boolean(detail && detail.stale);
+        this.updateDlqDepths();
+    }
+
+    dlqItem(queue) {
+        return DLQ_ITEMS.find(item => item.queue === queue) || null;
+    }
+
+    // The queue's depth in the current reading, with that reading's time and whether it is still live.
+    dlqDepth(queue) {
+        const item = this.dlqItem(queue);
+        const reading = this.state.dlqReading;
+        const depth = item ? dlqDepthIn(reading, item.source, queue) : { kind: 'unreported' };
+        return { ...depth, stale: this.state.dlqReadingStale, at: reading?.timestamp ?? null };
+    }
+
+    // An empty queue has nothing to purge or replay. Only a live reading says it is empty: a stale
+    // one may predate messages that have since arrived, and an unknown depth is not zero.
+    dlqIsEmpty(depth) {
+        return depth.kind === 'count' && depth.messages === 0 && !depth.stale;
+    }
+
+    _dlqDepthText(depth) {
+        switch (depth.kind) {
+            case 'count': return depth.stale ? `${messageCount(depth.messages)} (not live)` : messageCount(depth.messages);
+            case 'unavailable': return 'unavailable';
+            case 'unreported': return 'not reported';
+            default: return 'no reading yet';
+        }
+    }
+
+    // The sentence each confirm dialog carries about how many messages the action will touch.
+    dlqDepthSentence(depth) {
+        switch (depth.kind) {
+            case 'count': {
+                const when = depth.at && !Number.isNaN(Date.parse(depth.at)) ? ` (${new Date(depth.at).toLocaleTimeString()})` : '';
+                const live = depth.stale ? ', which is not live: the count may have changed since' : '';
+                return `It held ${messageCount(depth.messages)} at the last reading${when}${live}.`;
+            }
+            case 'unavailable': return 'Its message count is unavailable: the last broker scrape failed.';
+            case 'unreported': return 'Its message count is unknown: the broker did not report this queue in the last reading.';
+            default: return 'Its message count is unknown: no reading has arrived yet.';
+        }
+    }
+
     renderDlqList() {
         const container = document.getElementById('dlq-list');
         if (!container) return;
 
         const items = DLQ_ITEMS.map(({ queue, service, type }) => {
             const row = document.createElement('div');
-            row.className = 'flex items-center justify-between py-3.5 border-b b-row';
+            row.className = 'flex flex-wrap items-center justify-between gap-2 py-3.5 border-b b-row';
+            row.dataset.dlqQueue = queue;
 
             const left = document.createElement('div');
-            left.className = 'flex items-center gap-3';
+            left.className = 'flex flex-wrap items-center gap-3 min-w-0';
 
             const icon = document.createElement('span');
             icon.className = 'material-symbols-outlined text-sm t-muted';
             icon.textContent = 'mail';
 
             const name = document.createElement('span');
-            name.className = 'text-xs mono t-mid';
+            name.className = 'text-xs mono t-mid break-all';
             name.textContent = queue;
 
             const serviceBadge = document.createElement('span');
@@ -999,8 +1073,13 @@ class AdminQueues extends AdminExtractions {
 
             left.append(icon, name, serviceBadge, typeBadge);
 
+            const depthEl = document.createElement('span');
+            depthEl.className = 'text-xs mono t-mid whitespace-nowrap';
+            depthEl.dataset.dlqDepth = '';
+
             const purgeBtn = document.createElement('button');
-            purgeBtn.className = 'text-[10px] px-3 py-1 rounded font-bold uppercase tracking-wider badge-error hover:opacity-80 transition-opacity flex items-center gap-1';
+            purgeBtn.className = 'text-[10px] px-3 py-1 rounded font-bold uppercase tracking-wider badge-error hover:opacity-80 transition-opacity flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed';
+            purgeBtn.dataset.dlqAction = 'purge';
             purgeBtn.addEventListener('click', () => this.purgeDlq(queue));
 
             const deleteIcon = document.createElement('span');
@@ -1011,7 +1090,8 @@ class AdminQueues extends AdminExtractions {
             purgeBtn.append(deleteIcon, document.createTextNode(' Purge'));
 
             const replayBtn = document.createElement('button');
-            replayBtn.className = 'text-[10px] px-3 py-1 rounded font-bold uppercase tracking-wider badge-running hover:opacity-80 transition-opacity flex items-center gap-1';
+            replayBtn.className = 'text-[10px] px-3 py-1 rounded font-bold uppercase tracking-wider badge-running hover:opacity-80 transition-opacity flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed';
+            replayBtn.dataset.dlqAction = 'replay';
             replayBtn.addEventListener('click', () => this.replayDlq(queue));
 
             const replayIcon = document.createElement('span');
@@ -1022,18 +1102,47 @@ class AdminQueues extends AdminExtractions {
             replayBtn.append(replayIcon, document.createTextNode(' Replay'));
 
             const actions = document.createElement('div');
-            actions.className = 'flex items-center gap-2';
-            actions.append(replayBtn, purgeBtn);
+            actions.className = 'flex flex-wrap items-center gap-2';
+            actions.append(depthEl, replayBtn, purgeBtn);
 
             row.append(left, actions);
             return row;
         });
 
         container.replaceChildren(...items);
+        this.updateDlqDepths();
+    }
+
+    // Each row's depth from the current reading; both buttons are disabled while the queue is empty.
+    updateDlqDepths() {
+        const container = document.getElementById('dlq-list');
+        if (!container) return;
+        for (const row of container.querySelectorAll('[data-dlq-queue]')) {
+            const queue = row.dataset.dlqQueue;
+            const depth = this.dlqDepth(queue);
+            row.dataset.dlqDepthKind = depth.kind;
+            const depthEl = row.querySelector('[data-dlq-depth]');
+            if (depthEl) {
+                depthEl.textContent = this._dlqDepthText(depth);
+                depthEl.dataset.dlqDepth = depth.kind === 'count' ? String(depth.messages) : depth.kind;
+            }
+            const empty = this.dlqIsEmpty(depth);
+            for (const button of row.querySelectorAll('[data-dlq-action]')) {
+                button.disabled = empty;
+                const verb = button.dataset.dlqAction === 'purge' ? 'purge' : 'replay';
+                button.title = empty ? `${queue} is empty: nothing to ${verb}` : '';
+                button.setAttribute('aria-label', `${verb === 'purge' ? 'Purge' : 'Replay'} ${queue} (${this._dlqDepthText(depth)})`);
+            }
+        }
     }
 
     async purgeDlq(queue) {
-        if (!confirm(`Are you sure you want to purge ${queue}?\n\nThis will permanently delete all messages in this dead letter queue.`)) {
+        const depth = this.dlqDepth(queue);
+        if (this.dlqIsEmpty(depth)) {
+            this.showToast(`${queue} is empty: nothing to purge`, 'error');
+            return;
+        }
+        if (!confirm(`Purge ${queue}?\n\n${this.dlqDepthSentence(depth)}\n\nPurging permanently deletes every message in this dead letter queue. It cannot be undone.`)) {
             return;
         }
 
@@ -1053,10 +1162,16 @@ class AdminQueues extends AdminExtractions {
         } catch {
             this.showToast('Connection error', 'error');
         }
+        this.refreshQueueCounts();
     }
 
     async replayDlq(queue) {
-        if (!confirm(`Replay ${queue}?\n\nThis moves the parked messages back to their work queue. Messages that cannot be republished stay in the dead letter queue.`)) {
+        const depth = this.dlqDepth(queue);
+        if (this.dlqIsEmpty(depth)) {
+            this.showToast(`${queue} is empty: nothing to replay`, 'error');
+            return;
+        }
+        if (!confirm(`Replay ${queue}?\n\n${this.dlqDepthSentence(depth)}\n\nReplay moves the parked messages back to their work queue, where the consumer processes them again. Messages that cannot be republished stay in the dead letter queue.`)) {
             return;
         }
 
