@@ -70,6 +70,7 @@ from dashboard.session_auth import (
     SessionRejected,
     cache_seconds_from_env,
     cookie_secure_from_env,
+    grace_seconds_from_env,
     install_ticket_redaction,
     request_authorization,
     require_console_request,
@@ -1079,9 +1080,19 @@ async def get_databases() -> JSONResponse:
 
 @app.get("/api/session")
 async def get_session(session: AdminSession = Depends(require_session)) -> JSONResponse:
-    """Report the live admin session; the console shell polls this to notice expiry or revocation."""
+    """Report the live admin session; the console shell polls this to notice expiry or revocation.
+
+    ``verified`` is false while catalog-api cannot answer and the console is honouring a session
+    it confirmed moments ago; ``grace_until`` says until when the console stays open, read-only.
+    """
     return JSONResponse(
-        content={"admin_id": session.admin_id, "email": session.email, "expires_at": session.expires_at.isoformat()},
+        content={
+            "admin_id": session.admin_id,
+            "email": session.email,
+            "expires_at": session.expires_at.isoformat(),
+            "verified": not session.read_only,
+            "grace_until": session.grace_until.isoformat() if session.grace_until else None,
+        },
         headers={"Cache-Control": "no-store"},
     )
 
@@ -1100,7 +1111,7 @@ async def issue_ws_ticket(request: Request) -> JSONResponse:
 
 def _ws_close_code(rejected: SessionRejected) -> int:
     """4401 when the session is missing or dead; 4503 when catalog-api could not answer."""
-    return WS_CLOSE_UNAVAILABLE if rejected.reason == "unavailable" else WS_CLOSE_UNAUTHENTICATED
+    return WS_CLOSE_UNAVAILABLE if rejected.reason in {"unavailable", "read-only"} else WS_CLOSE_UNAUTHENTICATED
 
 
 async def _discard_websocket(websocket: WebSocket) -> None:
@@ -1121,7 +1132,9 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     failure, which it cannot tell from a network drop. While open, the socket re-validates its
     session against catalog-api (again bypassing the cache) on a fixed 30-second schedule and at
     the session's expiry, and closes with 4401 as soon as catalog-api stops honouring it, or with
-    4503 when catalog-api cannot answer, so the browser backs off instead of signing out. The
+    4503 when catalog-api cannot answer, so the browser backs off instead of signing out. While
+    catalog-api cannot answer, a session it confirmed within the grace window keeps its feed
+    until the grace ends (the feed is read-only); only then does the socket close with 4503. The
     console never expects client frames; any that arrive are discarded and cannot postpone a
     re-check.
     """
@@ -1165,7 +1178,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         # queued cannot starve it either.
         next_check = time.monotonic() + _WS_SESSION_RECHECK_SECONDS
         while True:
-            if time.monotonic() >= next_check or session.seconds_left() <= 0:
+            if time.monotonic() >= next_check or session.usable_seconds() <= 0:
                 try:
                     session = await session_gate.validate_token(grant.token, fresh=True)
                 except SessionRejected as rejected:
@@ -1173,7 +1186,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     await websocket.close(code=_ws_close_code(rejected))
                     return
                 next_check = time.monotonic() + _WS_SESSION_RECHECK_SECONDS
-            wait = max(min(next_check - time.monotonic(), session.seconds_left()), 0.0)
+            wait = max(min(next_check - time.monotonic(), session.usable_seconds()), 0.0)
             try:
                 message = await asyncio.wait_for(websocket.receive(), timeout=wait)
             except TimeoutError:
@@ -1195,7 +1208,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 _admin_api_host = os.getenv("API_HOST", "api")
 _admin_api_port = int(os.getenv("API_PORT", "8004"))
 configure_admin_proxy(_admin_api_host, _admin_api_port)
-session_gate.configure(_admin_api_host, _admin_api_port, cache_seconds=cache_seconds_from_env(os.getenv("SESSION_CACHE_SECONDS")))
+session_gate.configure(
+    _admin_api_host,
+    _admin_api_port,
+    cache_seconds=cache_seconds_from_env(os.getenv("SESSION_CACHE_SECONDS")),
+    grace_seconds=grace_seconds_from_env(os.getenv("SESSION_GRACE_SECONDS")),
+)
 session_cookie.secure = cookie_secure_from_env(os.getenv("SESSION_COOKIE_SECURE"))
 # Login and logout are mounted without the console's gate: catalog-api validates both itself, and
 # logout must reach it even when the console cannot confirm the session. Every other admin route
