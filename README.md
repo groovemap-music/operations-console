@@ -6,7 +6,7 @@ It is for two audiences: operators who run a GrooveMap stack (start with the [ad
 
 ## Quick start
 
-You need the tools pinned in `.mise.toml`. The console starts even when its backing services are down and reports them as unavailable, but the views are empty without Neo4j, PostgreSQL, RabbitMQ, and `catalog-api` to read from.
+You need the tools pinned in `.mise.toml`. To try the console without a GrooveMap stack, run `just setup` and then `just dev` (see [Development](#development)). To run it against a real stack: the console starts even when its backing services are down and reports them as unavailable, but the views are empty without Neo4j, PostgreSQL, RabbitMQ, and `catalog-api` to read from.
 
 ```bash
 mise install
@@ -24,10 +24,19 @@ This source is licensed under the [GNU Affero General Public License v3.0 only](
 
 ## Development
 
-Prerequisites are pinned in `.mise.toml`. Python dependencies are locked in `uv.lock`; the Tailwind build is pinned in `package-lock.json`. After the quick start above, run `just check` before proposing a change.
+Prerequisites are pinned in `.mise.toml`. Python dependencies are locked in `uv.lock`; the Tailwind build is pinned in `package-lock.json`. After `mise install` and `just setup`, start the console with fixture data:
+
+```bash
+just dev
+```
+
+It builds the CSS, then serves the console at `http://localhost:8003` over fixed service, queue, and database readings, with an in-memory stand-in for `catalog-api` on another localhost port. It prints the URL and the fixture sign-in, `admin@example.com` / `correct-horse-battery`. No Neo4j, PostgreSQL, RabbitMQ, or `catalog-api` is needed. `just dev --port <port>` picks another console port; the fake `catalog-api`'s test controls (for example `POST /__fake__/outage` with `{"enabled": true}`) are under `/__fake__/`. Press Ctrl-C to stop both servers. These are the same servers the browser suite runs (`tests/dashboard_test_app.py`, `tests/fake_catalog_api.py`).
+
+Run `just check` before proposing a change.
 
 The stable repository interface is:
 
+- `just dev` — serve the console locally over fixture readings and a fake `catalog-api`, and print the sign-in.
 - `just setup` — install the locked Python and Node environments.
 - `just check` — run the authoritative pre-merge gate.
 - `just test` — run non-browser tests with coverage.

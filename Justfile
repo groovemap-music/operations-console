@@ -8,6 +8,10 @@ setup:
     uv sync --dev --frozen
     npm ci --ignore-scripts
 
+# Serve the console on http://localhost:8003 over fixture readings and a fake catalog-api, and print the fixture sign-in.
+dev *args: web-build
+    uv run python -m tests.dev_server {{args}}
+
 source-check:
     uvx --from ruff==0.16.6 ruff format --check .
     uvx --from ruff==0.16.6 ruff check .
