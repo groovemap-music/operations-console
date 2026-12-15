@@ -292,7 +292,12 @@ items derived from the live feed and says "Grafana alerts unavailable".
 
 The header status (Operational, Warning, Critical, Offline) is computed from the same items. It
 reads Unknown only before the console has reported any pipeline or datastore, and Connecting until
-the first reading.
+the first reading. Beside it, the age of the reading on the board ("updated 4s ago") counts up
+every second. The console publishes a reading every two seconds even while a datastore does not
+answer, so after 10 seconds without a new one the header reads **Stale** (or **No reading** before
+the first), and the Overview's figures are dimmed under a banner naming the reading they come from:
+they are no longer live. A datastore that has not answered the console for three seconds is shown
+as "No answer" with how long, keeps the figures it last gave, and raises a critical item.
 
 ## Triggering an extraction
 

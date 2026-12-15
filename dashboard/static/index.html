@@ -389,6 +389,16 @@
             color: var(--mx-text-high); font-size: 13px;
         }
         .attention-bar[hidden], .attention-bar [hidden] { display: none; }
+        /* The reading's age beside the header status, and the Overview's stale state. */
+        .reading-age { font-size: 10px; color: var(--mx-text-mid); }
+        .reading-age[data-stale="true"] { color: var(--mx-warn); font-weight: 700; }
+        .stale-banner {
+            background: var(--mx-surface); border: 1px solid var(--mx-warn); border-radius: 12px; padding: 8px 12px;
+            color: var(--mx-text-high); font-size: 13px; font-weight: 700;
+        }
+        .stale-banner::before { content: "▲ "; color: var(--mx-warn); }
+        .stale-banner[hidden] { display: none; }
+        #tab-overview[data-stale="true"] > :not(#stale-banner) { opacity: 0.45; filter: grayscale(0.8); }
         .attention-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
         .attention-toggle { font: inherit; font-size: 12px; font-weight: 700; color: var(--mx-accent); background: none; border: 0; cursor: pointer; padding: 2px 4px; }
         .attention-note { margin: 4px 0 0; font-size: 12px; color: var(--mx-warn); }
@@ -743,6 +753,8 @@
                     <div class="flex items-center space-x-2 mt-0.5">
                         <span id="operational-status-dot" class="w-3 h-3 rounded-full bg-st-warn animate-pulse"></span>
                         <span id="operational-status-text" class="text-[10px] st-warn font-bold uppercase tracking-widest">Connecting</span>
+                        <!-- How old the board's reading is; dashboard.js updates it every second. -->
+                        <span id="reading-age" class="reading-age mono" data-stale="false"></span>
                     </div>
                 </div>
             </div>
@@ -817,7 +829,11 @@
         <!-- ============================================================
              TAB: OVERVIEW (live pipeline, queue, and datastore view)
              ============================================================ -->
-        <div id="tab-overview" class="space-y-8">
+        <div id="tab-overview" class="space-y-8" data-stale="false">
+
+            <!-- Shown when no reading has arrived for READING_STALE_SECONDS: the figures below are then
+                 the last reading, dimmed, not live. -->
+            <p id="stale-banner" class="stale-banner" role="status" hidden></p>
 
             <!-- The matrix is the primary view; Run progress is the secondary one. -->
             <div class="space-y-3">
