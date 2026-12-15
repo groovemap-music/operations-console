@@ -530,6 +530,10 @@ class TestConcurrency:
         assert elapsed < 0.4 * 2
 
 
+def _postgres_up() -> console.DatabaseInfo:
+    return console.DatabaseInfo(name="PostgreSQL", status="healthy", connection_count=1, size=None, error=None)
+
+
 class TestPipelineDown:
     @pytest.mark.asyncio
     async def test_a_pipeline_whose_services_are_all_unreachable_is_reported_as_down(self) -> None:
@@ -550,7 +554,8 @@ class TestPipelineDown:
             patch.object(app, "get_service_statuses", side_effect=statuses),
             patch.object(app, "get_queue_info", new_callable=AsyncMock, return_value=None),
             patch.object(app, "get_platform_health", new_callable=AsyncMock, return_value=[]),
-            patch.object(app, "get_database_info", new_callable=AsyncMock, return_value=[]),
+            patch.object(app, "read_postgres", new_callable=AsyncMock, return_value=_postgres_up()),
+            patch.object(app, "read_neo4j", new_callable=AsyncMock, return_value=None),
             patch.object(app, "get_job_status", new_callable=AsyncMock, return_value=[]),
         ):
             metrics = await app.collect_all_metrics()
@@ -577,7 +582,8 @@ class TestPipelineDown:
             patch.object(app, "get_service_statuses", new_callable=AsyncMock, return_value=[]),
             patch.object(app, "get_queue_info", new_callable=AsyncMock, return_value=[]),
             patch.object(app, "get_platform_health", new_callable=AsyncMock, return_value=probed),
-            patch.object(app, "get_database_info", new_callable=AsyncMock, return_value=databases),
+            patch.object(app, "read_postgres", new_callable=AsyncMock, return_value=databases[0]),
+            patch.object(app, "read_neo4j", new_callable=AsyncMock, return_value=databases[1]),
             patch.object(app, "get_job_status", new_callable=AsyncMock, return_value=[]),
         ):
             metrics = await app.collect_all_metrics()

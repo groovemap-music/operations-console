@@ -380,6 +380,11 @@ def embeddings_job(row: tuple[str, date, datetime] | None) -> JobStatus:
     )
 
 
+def embeddings_silent(seconds: float) -> JobStatus:
+    """The embeddings record has been asked for and PostgreSQL has not answered yet."""
+    return JobStatus(name=EMBEDDINGS_JOB, monitored=False, detail=f"no answer from PostgreSQL for {seconds:.0f} s")
+
+
 def embeddings_unreadable() -> JobStatus:
     """The embeddings record could not be read with the console's connection (no table, no grant, no database)."""
     return JobStatus(name=EMBEDDINGS_JOB, monitored=False, detail=NOT_MONITORED)
