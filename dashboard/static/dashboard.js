@@ -566,10 +566,17 @@ const TopologyFlow = (() => {
 // self-labelled cell layout (the matrix CSS in index.html holds the same breakpoint).
 const MATRIX_STACKED_MAX_WIDTH = 479;
 const MATRIX_STACKED_MIN_CONSUMERS = 3;
+// Below this width even two consumer columns are narrower than the longest consumer name
+// ("Brainzgraphinator" needs about 110 px with its padding; at 320 px a column gets 92), so
+// any pipeline with two or more consumers stacks.
+const MATRIX_TINY_MAX_WIDTH = 359;
+const MATRIX_TINY_STACKED_MIN_CONSUMERS = 2;
 
-// A 390 px grid of more than two consumer columns breaks names mid-word, so on a narrow viewport
-// each entity becomes a two-column block of cells that carry their consumer's name.
-function matrixLayout(consumerCount, narrow) {
+// A 390 px grid of more than two consumer columns breaks names mid-word, and so does a 320 px
+// grid of two, so on a narrow viewport each entity becomes a two-column block of cells that
+// carry their consumer's name.
+function matrixLayout(consumerCount, narrow, tiny = false) {
+    if (tiny && consumerCount >= MATRIX_TINY_STACKED_MIN_CONSUMERS) return 'stacked';
     return narrow && consumerCount >= MATRIX_STACKED_MIN_CONSUMERS ? 'stacked' : 'grid';
 }
 
@@ -644,6 +651,8 @@ class Dashboard {
 
         this.narrowViewport = window.matchMedia?.(`(max-width: ${MATRIX_STACKED_MAX_WIDTH}px)`);
         this.narrowViewport?.addEventListener?.('change', () => this._applyMatrixLayout());
+        this.tinyViewport = window.matchMedia?.(`(max-width: ${MATRIX_TINY_MAX_WIDTH}px)`);
+        this.tinyViewport?.addEventListener?.('change', () => this._applyMatrixLayout());
 
         // The topology drill-down exists only on a wide viewport; narrowing the window closes it.
         this.wideViewport = window.matchMedia?.(`(min-width: ${TopologyFlow.MIN_WIDTH}px)`);
@@ -1466,11 +1475,13 @@ class Dashboard {
         return this._el('section', { id: `pipeline-${pipeline.id}`, cls: 'mx-pipeline hidden' }, head, headline, grid);
     }
 
-    // Stacked below the phone breakpoint when a pipeline has more than two consumers.
+    // Stacked below the phone breakpoint when a pipeline has more than two consumers, and below
+    // the smallest-phone breakpoint when it has two.
     _applyMatrixLayout() {
         const narrow = this.narrowViewport ? this.narrowViewport.matches : window.innerWidth <= MATRIX_STACKED_MAX_WIDTH;
+        const tiny = this.tinyViewport ? this.tinyViewport.matches : window.innerWidth <= MATRIX_TINY_MAX_WIDTH;
         document.querySelectorAll('[data-matrix]').forEach(grid => {
-            grid.classList.toggle('mx-stacked', matrixLayout(Number(grid.dataset.consumers), narrow) === 'stacked');
+            grid.classList.toggle('mx-stacked', matrixLayout(Number(grid.dataset.consumers), narrow, tiny) === 'stacked');
         });
     }
 

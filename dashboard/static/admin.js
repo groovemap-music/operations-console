@@ -59,6 +59,11 @@ function messageCount(n) {
     return `${Number(n).toLocaleString()} message${n === 1 ? '' : 's'}`;
 }
 
+// A DLQ row's Replay and Purge buttons. Below the sm breakpoint (a phone) each is a 44 px touch
+// target, the size the platform guidelines ask of a control, and Purge cannot be undone.
+const DLQ_ACTION_BUTTON = 'text-[10px] px-3 py-1 max-sm:min-h-11 max-sm:px-4 rounded font-bold uppercase tracking-wider '
+    + 'hover:opacity-80 transition-opacity flex items-center justify-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed';
+
 // The admin bearer lives in an HttpOnly session cookie the console sets at sign-in, so no
 // script here can read it; the browser attaches it to every console request by itself. Every
 // request also carries this header, without which the console refuses a state-changing one, so
@@ -1078,7 +1083,7 @@ class AdminQueues extends AdminExtractions {
             depthEl.dataset.dlqDepth = '';
 
             const purgeBtn = document.createElement('button');
-            purgeBtn.className = 'text-[10px] px-3 py-1 rounded font-bold uppercase tracking-wider badge-error hover:opacity-80 transition-opacity flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed';
+            purgeBtn.className = `${DLQ_ACTION_BUTTON} badge-error`;
             purgeBtn.dataset.dlqAction = 'purge';
             purgeBtn.addEventListener('click', () => this.purgeDlq(queue));
 
@@ -1090,7 +1095,7 @@ class AdminQueues extends AdminExtractions {
             purgeBtn.append(deleteIcon, document.createTextNode(' Purge'));
 
             const replayBtn = document.createElement('button');
-            replayBtn.className = 'text-[10px] px-3 py-1 rounded font-bold uppercase tracking-wider badge-running hover:opacity-80 transition-opacity flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed';
+            replayBtn.className = `${DLQ_ACTION_BUTTON} badge-running`;
             replayBtn.dataset.dlqAction = 'replay';
             replayBtn.addEventListener('click', () => this.replayDlq(queue));
 
@@ -1102,7 +1107,7 @@ class AdminQueues extends AdminExtractions {
             replayBtn.append(replayIcon, document.createTextNode(' Replay'));
 
             const actions = document.createElement('div');
-            actions.className = 'flex flex-wrap items-center gap-2';
+            actions.className = 'flex flex-wrap items-center gap-2 max-sm:gap-3';
             actions.append(depthEl, replayBtn, purgeBtn);
 
             row.append(left, actions);
