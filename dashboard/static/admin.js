@@ -1511,34 +1511,24 @@ class AdminQueueHistory extends AdminFeedback {
         const queues = data.queues || [];
         const dlqs = data.dlq_summary || [];
 
-        const totalDepth = queues.reduce((sum, q) => {
-            const pts = q.data_points || [];
-            const latest = pts.length > 0 ? (pts[pts.length - 1].messages_ready || 0) : 0;
-            return sum + latest;
-        }, 0);
-        const depthSparkPoints = this._aggregateSparkline(queues, 'messages_ready');
+        // A queue with no reading is not an empty queue: each total is null when no series has a
+        // latest reading (history unavailable, or no points), so the tile says so instead of 0.
+        const totalDepth = this._sumLatest(queues, 'messages_ready');
+        const depthSparkPoints = totalDepth == null ? [] : this._aggregateSparkline(queues, 'messages_ready');
 
-        const dlqTotal = dlqs.reduce((sum, q) => {
-            const pts = q.data_points || [];
-            const latest = pts.length > 0 ? (pts[pts.length - 1].messages_ready || 0) : 0;
-            return sum + latest;
-        }, 0);
-        const dlqSparkPoints = this._aggregateSparkline(dlqs, 'messages_ready');
+        const dlqTotal = this._sumLatest(dlqs, 'messages_ready');
+        const dlqSparkPoints = dlqTotal == null ? [] : this._aggregateSparkline(dlqs, 'messages_ready');
 
         const avgPublish = this._avgLatest(queues, 'publish_rate');
         const avgAck = this._avgLatest(queues, 'ack_rate');
-        const totalConsumers = queues.reduce((sum, q) => {
-            const pts = q.data_points || [];
-            const latest = pts.length > 0 ? (pts[pts.length - 1].consumers || 0) : 0;
-            return sum + latest;
-        }, 0);
+        const totalConsumers = this._sumLatest(queues, 'consumers');
 
         const tiles = [
-            { label: 'Total Queue Depth', value: totalDepth.toLocaleString(), spark: depthSparkPoints, color: 'var(--series-1)' },
-            { label: 'DLQ Messages', value: dlqTotal.toLocaleString(), spark: dlqSparkPoints, color: 'var(--status-err)' },
+            { label: 'Total Queue Depth', value: totalDepth == null ? 'No data' : totalDepth.toLocaleString(), spark: depthSparkPoints, color: 'var(--series-1)' },
+            { label: 'DLQ Messages', value: dlqTotal == null ? 'No data' : dlqTotal.toLocaleString(), spark: dlqSparkPoints, color: 'var(--status-err)' },
             { label: 'Avg Publish Rate', value: avgPublish == null ? 'No rate data' : `${avgPublish.toFixed(1)}/s`, spark: null, color: null },
             { label: 'Avg Ack Rate', value: avgAck == null ? 'No rate data' : `${avgAck.toFixed(1)}/s`, spark: null, color: null },
-            { label: 'Active Consumers', value: totalConsumers.toLocaleString(), spark: null, color: null },
+            { label: 'Active Consumers', value: totalConsumers == null ? 'No data' : totalConsumers.toLocaleString(), spark: null, color: null },
         ];
 
         container.replaceChildren(...tiles.map(t => {
@@ -1585,7 +1575,7 @@ class AdminQueueHistory extends AdminFeedback {
             const pts = q.data_points || [];
             return {
                 label: _shortQueueName(q.queue_name || `Queue ${i + 1}`),
-                data: pts.map(p => ({ x: p.timestamp, y: p.messages_ready || 0 })),
+                data: pts.map(p => ({ x: p.timestamp, y: p.messages_ready ?? null })),
                 borderColor: seriesColor(i),
                 backgroundColor: seriesColor(i) + '20',
                 borderWidth: 2,
@@ -1668,15 +1658,15 @@ class AdminQueueHistory extends AdminFeedback {
             row.className = 'flex items-center justify-between';
 
             const pts = q.data_points || [];
-            const latest = pts.length > 0 ? (pts[pts.length - 1].messages_ready || 0) : 0;
+            const latest = this._sumLatest([q], 'messages_ready');
 
             const val = document.createElement('p');
             val.className = 'text-xl font-semibold mono t-high';
-            val.textContent = latest.toLocaleString();
+            val.textContent = latest == null ? '\u2014' : latest.toLocaleString();
 
             row.appendChild(val);
 
-            const sparkPts = pts.map(p => p.messages_ready || 0);
+            const sparkPts = pts.map(p => p.messages_ready).filter(v => v != null);
             if (sparkPts.length >= 2) {
                 const sparkDiv = document.createElement('div');
                 sparkDiv.appendChild(this._createSparklineSVGElement(sparkPts, 'var(--status-err)'));
@@ -1938,7 +1928,8 @@ class AdminServiceHealth extends AdminQueueHistory {
         else if (this.activeTab === 'system-health') this.fetchHealthHistory(this._getRange());
     }
 
-    // VictoriaMetrics is down: say so explicitly and drop stale panels. The live Overview does not depend on it.
+    // VictoriaMetrics is down: say so explicitly and replace stale panels with their no-data state (never zeros).
+    // The live Overview does not depend on it.
     _showHistoryUnavailable(kind, errorEl, errorMsgEl) {
         this._showInlineError(errorEl, errorMsgEl, 'History unavailable: the metrics store is not answering. Live data on Overview is unaffected.');
         if (kind === 'queue') {
@@ -1969,6 +1960,21 @@ class AdminServiceHealth extends AdminQueueHistory {
             result.push(sum);
         }
         return result;
+    }
+
+    _sumLatest(queues, field) {
+        // null when no queue has a reading, so a missing depth or consumer count shows as "no data" rather than 0
+        let sum = 0;
+        let count = 0;
+        for (const q of queues || []) {
+            const pts = q.data_points || [];
+            const latest = pts.length > 0 ? pts[pts.length - 1][field] : null;
+            if (latest != null) {
+                sum += latest;
+                count++;
+            }
+        }
+        return count > 0 ? sum : null;
     }
 
     _avgLatest(queues, field) {
