@@ -14,6 +14,10 @@ const SESSION_REFUSALS = new Set([401, 503]);
 // Every reconnect waits, so a refusal the session check cannot explain (catalog-api down while
 // the console's cache still vouches for the session) never turns into a tight loop.
 const RECONNECT_BASE_MS = 5000;
+// The server publishes a reading every two seconds whatever its sources do. Five missed readings
+// and the board is stale: it says so instead of showing the last figures as live.
+const READING_STALE_SECONDS = 10;
+const READING_AGE_TICK_MS = 1000;
 const RECONNECT_MAX_MS = 60000;
 
 // Operator actions shown in the System Event Log, read from the audit log every minute.
@@ -230,10 +234,14 @@ const Attention = (() => {
         }));
     }
 
+    // A datastore that has stopped answering says for how long; its figures are the last it gave.
     function datastoreItems(databases) {
         return (databases || []).filter(db => db.status !== DATASTORE_OK).map(db => ({
             id: `datastore:${String(db.name).toLowerCase()}`, severity: 'crit', kind: 'datastore-unavailable',
-            text: `${db.name} is unavailable`, target: { type: 'tab', tab: TAB_STORAGE },
+            text: db.no_answer_seconds != null
+                ? `${db.name}: no answer for ${QueueHealth.formatDuration(db.no_answer_seconds)}`
+                : `${db.name} is unavailable`,
+            target: { type: 'tab', tab: TAB_STORAGE },
         }));
     }
 
@@ -576,6 +584,12 @@ class Dashboard {
         this.connecting = false;
         this.reconnectTimer = null;
         this.reconnectDelay = RECONNECT_BASE_MS;
+        // The age of the reading on the board: when it arrived (browser clock, so server clock skew
+        // cannot hide a stale board), when this session started watching, and whether it is stale.
+        this.readingAt = null;
+        this.watchingSince = null;
+        this.stale = false;
+        this.ageTimer = null;
         // The System Event Log, newest first: events the server detected and streamed (`server`),
         // recent operator actions from the audit log (`audit`), and dead-letter queue health changes
         // the matrix derives in this browser (`local`). Connect and disconnect are the connection indicator's
@@ -669,6 +683,7 @@ class Dashboard {
             return;
         }
         this.reconnectDelay = RECONNECT_BASE_MS;
+        this.startAgeTicker();
         this.initialLoad = this.fetchInitialData();
         this.initializeWebSocket();
         this.startAlertPolling();
@@ -689,6 +704,7 @@ class Dashboard {
         this.stopAlertPolling();
         this.stopAuditPolling();
         this.stopProgressPolling();
+        this.stopAgeTicker();
         this.runs = {};
         this.runProgress = {};
         document.getElementById('run-progress')?.replaceChildren();
@@ -697,6 +713,10 @@ class Dashboard {
         this.lastServerEventId = 0;
         this.renderActivityLog();
         this.lastReading = null;
+        this.readingAt = null;
+        this.watchingSince = null;
+        this.stale = false;
+        this.renderReadingAge(0);
         this.alerts = null;
         this.attentionSeen = new Set();
         this.attentionCollapsed = false;
@@ -861,6 +881,7 @@ class Dashboard {
             offline: ['bg-st-err', 'st-err'],
             unknown: ['bg-st-warn animate-pulse', 'st-warn'],
             connecting: ['bg-st-warn animate-pulse', 'st-warn'],
+            stale: ['bg-st-warn', 'st-warn'],
         };
         const [dotClasses, textClass] = looks[status.key];
         dot.className = `w-3 h-3 rounded-full ${dotClasses}`;
@@ -900,7 +921,11 @@ class Dashboard {
         const items = Attention.derive(inputs);
         const services = inputs.pipelines.flatMap(p => p.services);
         const reported = inputs.pipelines.length > 0 || inputs.databases.length > 0;
-        this.updateOverallStatus(this.lastReading === null ? { key: 'connecting', label: 'Connecting' } : Attention.overall({ reported, items, services }));
+        let status;
+        if (this.stale) status = { key: 'stale', label: this.lastReading ? 'Stale' : 'No reading' };
+        else if (this.lastReading === null) status = { key: 'connecting', label: 'Connecting' };
+        else status = Attention.overall({ reported, items, services });
+        this.updateOverallStatus(status);
 
         if (items.some(item => !this.attentionSeen.has(item.id))) this.attentionCollapsed = false;
         this.attentionSeen = new Set(items.map(item => item.id));
@@ -1147,7 +1172,63 @@ class Dashboard {
         this.updateLastUpdated(data.timestamp);
 
         this.lastReading = data;
+        this.readingAt = Date.now();
+        this.stale = false;
+        this.renderReadingAge(0);
         this.updateAttention();
+    }
+
+    // ─── Reading age: the board says how old its figures are, and when they stop being live ─────
+
+    startAgeTicker() {
+        this.stopAgeTicker();
+        this.watchingSince = Date.now();
+        this.ageTimer = setInterval(() => this.tickReadingAge(), READING_AGE_TICK_MS);
+    }
+
+    stopAgeTicker() {
+        if (this.ageTimer) clearInterval(this.ageTimer);
+        this.ageTimer = null;
+    }
+
+    // Seconds since the board's reading arrived, or since watching began when none has yet.
+    readingAge(now = Date.now()) {
+        const since = this.readingAt ?? this.watchingSince;
+        return since == null ? 0 : Math.max(0, (now - since) / 1000);
+    }
+
+    tickReadingAge(now = Date.now()) {
+        const age = this.readingAge(now);
+        const stale = age >= READING_STALE_SECONDS;
+        const changed = stale !== this.stale;
+        this.stale = stale;
+        this.renderReadingAge(age);
+        if (changed) this.updateAttention();
+    }
+
+    // The age beside the header status, and the Overview's stale state: dimmed figures under a
+    // banner that says how long nothing has arrived and which reading is still shown.
+    renderReadingAge(age) {
+        const ageText = QueueHealth.formatDuration(age);
+        const label = document.getElementById('reading-age');
+        if (label) {
+            if (this.stale) label.textContent = this.lastReading ? `no new reading for ${ageText}` : `no reading for ${ageText}`;
+            else label.textContent = this.lastReading ? `updated ${ageText} ago` : '';
+            label.dataset.stale = String(this.stale);
+        }
+        const board = document.getElementById('tab-overview');
+        if (board) board.dataset.stale = String(this.stale);
+        const banner = document.getElementById('stale-banner');
+        if (banner) {
+            banner.hidden = !this.stale;
+            if (!this.stale) banner.textContent = '';
+            else if (this.lastReading) {
+                const shown = this.lastReading.timestamp ? new Date(this.lastReading.timestamp).toLocaleTimeString() : 'earlier';
+                banner.textContent = `No new reading for ${ageText}. The figures below are the reading from ${shown}, not live.`;
+            } else {
+                banner.textContent = `No reading has arrived for ${ageText}.`;
+            }
+        }
     }
 
     // ─── Service cards ────────────────────────────────────────────────────────
@@ -2211,6 +2292,16 @@ class Dashboard {
 
     // ─── Database cards ───────────────────────────────────────────────────────
 
+    _datastoreBadge(badge, db) {
+        if (!badge) return;
+        const healthy = db.status === 'healthy';
+        badge.textContent = healthy ? 'Healthy'
+            : db.no_answer_seconds != null ? `No answer ${QueueHealth.formatDuration(db.no_answer_seconds)}` : 'Unavailable';
+        badge.className = `text-[10px] font-bold uppercase ${healthy ? 'st-ok' : 'st-err'}`;
+        if (db.no_answer_seconds != null && db.answered_at) badge.title = `Figures from ${new Date(db.answered_at).toLocaleTimeString()}`;
+        else badge.removeAttribute('title');
+    }
+
     updateDatabases(databases) {
         databases.forEach(db => {
             const key = db.name.toLowerCase();
@@ -2220,13 +2311,11 @@ class Dashboard {
                 const nodesEl = document.getElementById('neo4j-nodes');
                 const relsEl  = document.getElementById('neo4j-relationships');
 
-                if (badge) {
-                    badge.textContent = db.status === 'healthy' ? 'Healthy' : 'Unavailable';
-                    badge.className = `text-[10px] font-bold uppercase ${db.status === 'healthy' ? 'st-ok' : 'st-err'}`;
-                }
+                this._datastoreBadge(badge, db);
 
                 if (nodesEl && relsEl) {
-                    if (db.size && db.status === 'healthy') {
+                    // A datastore that stopped answering keeps the figures it last gave; the badge says so.
+                    if (db.size) {
                         // Backend formats as "X nodes, Y relationships"
                         const m = db.size.match(/^([\d,]+)\s+nodes?,\s+([\d,]+)\s+relationships?/i);
                         if (m) {
@@ -2247,10 +2336,7 @@ class Dashboard {
                 const connEl = document.getElementById('postgresql-connections');
                 const sizeEl = document.getElementById('postgresql-size');
 
-                if (badge) {
-                    badge.textContent = db.status === 'healthy' ? 'Healthy' : 'Unavailable';
-                    badge.className = `text-[10px] font-bold uppercase ${db.status === 'healthy' ? 'st-ok' : 'st-err'}`;
-                }
+                this._datastoreBadge(badge, db);
                 if (connEl) connEl.textContent = db.connection_count != null ? db.connection_count.toString() : '—';
                 if (sizeEl) sizeEl.textContent = db.size || '—';
             }

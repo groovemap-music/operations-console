@@ -87,8 +87,7 @@ class MockDashboardApp(DashboardApp):
         The first reading is in place (and is the event baseline) before the app serves a request, so a
         request or a seeded event cannot race the loop's first poll, which waits one interval.
         """
-        self.latest_metrics = await self.collect_all_metrics()
-        self.events.observe(self.latest_metrics)
+        self.publish(await self.collect_all_metrics())
         self.update_task = asyncio.create_task(self._loop_after_first_interval())
 
     async def _loop_after_first_interval(self) -> None:
@@ -148,12 +147,13 @@ class MockDashboardApp(DashboardApp):
         """Jobs without a readable record."""
         return [JobStatus(name="schema-init", monitored=False, detail="not monitored here")]
 
-    async def get_database_info(self) -> list[console.DatabaseInfo]:
-        """Fixed, healthy datastore readings."""
-        return [
-            console.DatabaseInfo(name="PostgreSQL", status="healthy", connection_count=5, size="100.5 MB", error=None),
-            console.DatabaseInfo(name="Neo4j", status="healthy", connection_count=1, size="1,000 nodes, 5,000 relationships", error=None),
-        ]
+    async def read_postgres(self) -> console.DatabaseInfo:
+        """A fixed, healthy PostgreSQL reading."""
+        return console.DatabaseInfo(name="PostgreSQL", status="healthy", connection_count=5, size="100.5 MB", error=None)
+
+    async def read_neo4j(self) -> console.DatabaseInfo | None:
+        """A fixed, healthy Neo4j reading."""
+        return console.DatabaseInfo(name="Neo4j", status="healthy", connection_count=1, size="1,000 nodes, 5,000 relationships", error=None)
 
 
 def _lifespan(include_musicbrainz: bool, parked_marker: bool = False) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
