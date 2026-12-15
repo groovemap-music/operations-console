@@ -180,6 +180,15 @@ describe('Overview matrix stacked fallback', () => {
         expect(parts(cell('synthetic', 'gamma', 'tracks')).cname).toBe('Gamma');
     });
 
+    it('stacks a two-consumer pipeline on the smallest phones, and returns it to the grid above them', () => {
+        const dashboard = makeDashboard({ narrow: true, tiny: true });
+        dashboard.renderTopology(topology(discogs()));
+        expect(document.querySelector('[data-matrix="discogs"]').classList.contains('mx-stacked')).toBe(true);
+        dashboard.tinyViewport.matches = false;
+        dashboard._applyMatrixLayout();
+        expect(document.querySelector('[data-matrix="discogs"]').classList.contains('mx-stacked')).toBe(false);
+    });
+
     it('returns to the grid when the viewport widens', () => {
         const dashboard = makeDashboard({ narrow: true });
         dashboard.renderTopology(topology(synthetic()));

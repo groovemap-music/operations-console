@@ -148,4 +148,11 @@ describe('stacked fallback', () => {
         expect(matrixLayout(2, true)).toBe('grid');
         expect(matrixLayout(4, false)).toBe('grid');
     });
+
+    it('stacks two consumers on the smallest phones, whose columns cannot hold a consumer name', () => {
+        expect(matrixLayout(2, true, true)).toBe('stacked');
+        expect(matrixLayout(4, true, true)).toBe('stacked');
+        expect(matrixLayout(1, true, true)).toBe('grid');
+        expect(matrixLayout(2, true, false)).toBe('grid');
+    });
 });
