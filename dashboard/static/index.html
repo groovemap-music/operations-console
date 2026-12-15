@@ -1487,8 +1487,11 @@
                         </select>
                         <span id="ea-source-badge" class="text-[10px] px-2 py-0.5 rounded uppercase font-bold badge-idle" style="display:none">source</span>
                         <span id="ea-loading-spinner" class="material-symbols-outlined text-sm animate-spin" style="display:none;color:var(--accent)">progress_activity</span>
+                        <span id="ea-error" role="alert" class="text-xs st-warn flex items-center gap-1" style="display:none">
+                            <span class="material-symbols-outlined text-xs">warning</span> <span id="ea-error-msg"></span>
+                        </span>
                         <button id="ea-refresh-btn" class="text-xs font-bold uppercase tracking-wider t-dim flex items-center gap-1">
-                            <span class="material-symbols-outlined text-sm">refresh</span> Refresh
+                            <span class="material-symbols-outlined text-sm">refresh</span> <span id="ea-refresh-label">Refresh</span>
                         </button>
                     </div>
                 </div>

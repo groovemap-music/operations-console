@@ -549,7 +549,7 @@ class AdminInteractions {
         }
 
         const eaRefreshBtn = document.getElementById('ea-refresh-btn');
-        if (eaRefreshBtn) eaRefreshBtn.addEventListener('click', () => this._eaLoadReport());
+        if (eaRefreshBtn) eaRefreshBtn.addEventListener('click', () => this._eaRefresh());
 
         const eaSelectAll = document.getElementById('ea-select-all');
         if (eaSelectAll) eaSelectAll.addEventListener('change', (e) => this._eaToggleSelectAll(e.target.checked));
@@ -2274,10 +2274,39 @@ class AdminContracts extends AdminServiceHealth {
         if (viewName === 'prompt') this._eaUpdatePromptCount();
     }
 
+    _eaShowError(message) {
+        this._showInlineError(document.getElementById('ea-error'), document.getElementById('ea-error-msg'), message);
+        this._setText('ea-refresh-label', 'Retry');
+    }
+
+    _eaClearError() {
+        const errorEl = document.getElementById('ea-error');
+        if (errorEl) errorEl.style.display = 'none';
+        this._setText('ea-refresh-label', 'Refresh');
+    }
+
+    // Refresh / Retry: with no version list yet (its load failed) ask for the list again, otherwise the report.
+    _eaRefresh() {
+        const sel = document.getElementById('ea-version-select');
+        if (!this._eaVersions || this._eaVersions.length === 0 || !sel || sel.value === '') {
+            return this.fetchExtractionAnalysisVersions();
+        }
+        return this._eaLoadReport();
+    }
+
+    async _eaFailureMessage(resp, fallback) {
+        const err = await resp.json().catch(() => ({}));
+        return err.detail || `${fallback} (error ${resp.status})`;
+    }
+
     async fetchExtractionAnalysisVersions() {
+        this._eaClearError();
         try {
             const resp = await this.authFetch('/admin/api/extraction-analysis/versions');
-            if (!resp.ok) return;
+            if (!resp.ok) {
+                this._eaShowError(await this._eaFailureMessage(resp, 'Failed to load versions'));
+                return;
+            }
             const data = await resp.json();
             this._eaVersions = data.versions || [];
             this._eaPopulateVersionSelects();
@@ -2290,7 +2319,7 @@ class AdminContracts extends AdminServiceHealth {
                 }
             }
         } catch {
-            // Silently fail — non-critical
+            this._eaShowError('Failed to load versions');
         }
     }
 
@@ -2334,6 +2363,7 @@ class AdminContracts extends AdminServiceHealth {
 
         // Reset parsing errors cache for new version
         this._eaParsingErrors = null;
+        this._eaClearError();
 
         const spinner = document.getElementById('ea-loading-spinner');
         if (spinner) spinner.style.display = '';
@@ -2346,7 +2376,9 @@ class AdminContracts extends AdminServiceHealth {
                 this.authFetch(`/admin/api/extraction-analysis/${encodeURIComponent(version)}/media-mapping-coverage`),
             ]);
 
-            if (summaryResp.ok) {
+            if (!summaryResp.ok) {
+                this._eaShowError(await this._eaFailureMessage(summaryResp, 'Failed to load the report'));
+            } else {
                 const summary = await summaryResp.json();
                 // Update source badge
                 const badge = document.getElementById('ea-source-badge');
@@ -2373,7 +2405,7 @@ class AdminContracts extends AdminServiceHealth {
                 this._eaRenderMediaMappingCoverage(null);
             }
         } catch {
-            // Coverage is optional; leave the existing view unchanged if it cannot load.
+            this._eaShowError('Failed to load the report');
         } finally {
             if (spinner) spinner.style.display = 'none';
         }
