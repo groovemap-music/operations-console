@@ -398,6 +398,14 @@
         }
         .stale-banner::before { content: "▲ "; color: var(--mx-warn); }
         .stale-banner[hidden] { display: none; }
+        /* catalog-api cannot re-verify the session: the console stays open read-only for a short grace. */
+        .session-read-only-banner {
+            background: var(--mx-surface); border: 1px solid var(--mx-warn); border-radius: 12px; padding: 8px 12px;
+            color: var(--mx-text-high); font-size: 13px;
+        }
+        .session-read-only-banner strong::before { content: "▲ "; color: var(--mx-warn); }
+        .session-read-only-banner[hidden] { display: none; }
+        [data-console-action]:disabled { opacity: 0.4; cursor: not-allowed; }
         #tab-overview[data-stale="true"] > :not(#stale-banner) { opacity: 0.45; filter: grayscale(0.8); }
         .attention-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
         .attention-toggle { font: inherit; font-size: 12px; font-weight: 700; color: var(--mx-accent); background: none; border: 0; cursor: pointer; padding: 2px 4px; }
@@ -773,6 +781,13 @@
             </div>
         </header>
 
+        <!-- Shown while catalog-api cannot re-verify the session: the console stays open read-only,
+             every action disabled, until catalog-api answers again or the short grace ends. -->
+        <section id="session-read-only-banner" class="session-read-only-banner" role="status" aria-live="polite" hidden>
+            <strong>Read-only: catalog-api is unreachable.</strong>
+            <span id="session-read-only-detail"></span>
+        </section>
+
         <!-- Attention bar: every critical and warning item, at the top of every tab. Hidden (quiet and
              empty) when nothing is wrong; filled by dashboard.js from the live feed and /api/alerts. -->
         <section id="attention-bar" class="attention-bar" aria-label="Needs attention" hidden>
@@ -996,11 +1011,11 @@
                     <span id="extraction-status" class="text-[10px] px-2 py-0.5 rounded uppercase font-bold badge-idle">Idle</span>
                 </div>
                 <div class="flex flex-wrap items-center gap-4">
-                    <button id="trigger-discogs-btn"
+                    <button id="trigger-discogs-btn" data-console-action
                             class="btn-accent px-6 py-2.5 rounded-lg text-sm font-semibold flex items-center gap-2">
                         <span class="material-symbols-outlined text-sm">play_arrow</span> Trigger Discogs
                     </button>
-                    <button id="trigger-musicbrainz-btn"
+                    <button id="trigger-musicbrainz-btn" data-console-action
                             class="btn-accent px-6 py-2.5 rounded-lg text-sm font-semibold flex items-center gap-2">
                         <span class="material-symbols-outlined text-sm">play_arrow</span> Trigger MusicBrainz
                     </button>
@@ -1690,10 +1705,10 @@
                         </h3>
                         <div class="flex items-center gap-3 card-head-controls">
                             <span id="ea-prompt-count" class="text-xs t-dim">0 rules selected</span>
-                            <button id="ea-generate-btn" class="btn-accent px-4 py-1.5 rounded text-xs font-semibold flex items-center gap-1">
+                            <button id="ea-generate-btn" data-console-action class="btn-accent px-4 py-1.5 rounded text-xs font-semibold flex items-center gap-1">
                                 <span class="material-symbols-outlined text-sm">auto_awesome</span> Generate
                             </button>
-                            <button id="ea-ai-generate-btn" class="btn-accent px-4 py-1.5 rounded text-xs font-semibold flex items-center gap-1">
+                            <button id="ea-ai-generate-btn" data-console-action class="btn-accent px-4 py-1.5 rounded text-xs font-semibold flex items-center gap-1">
                                 <span class="material-symbols-outlined text-sm">psychology</span> Analyze with AI
                                 <span id="ea-ai-spinner" class="material-symbols-outlined text-sm animate-spin" style="display:none">progress_activity</span>
                             </button>

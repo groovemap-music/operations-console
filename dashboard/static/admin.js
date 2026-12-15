@@ -105,14 +105,21 @@ const SESSION_END_MESSAGES = {
     'signed-out-unconfirmed': 'You are signed out of this browser, but catalog-api did not confirm the sign-out, so the session may still be valid until it expires.',
     missing: 'Your session expired or was revoked. Sign in again.',
     invalid: 'Your session expired or was revoked. Sign in again.',
-    unavailable: 'catalog-api is unreachable, so your session could not be verified. Sign in again once it is back.',
-    'console-unreachable': 'The operations console could not be reached. Sign in again once it is back.',
+    unavailable: 'catalog-api is unreachable, so your session could not be verified. The console resumes by itself once it is back.',
+    'console-unreachable': 'The operations console could not be reached. This page resumes by itself once it is back.',
 };
 
 // Reasons after which the session is over: the console has cleared its cookie (or is retried
-// until it does). After an outage the session may still be live, so the cookie is kept and a
-// reload resumes the session once the dependency is back.
+// until it does). After an outage the session may still be live, so the cookie is kept.
 const SESSION_DISCARD_REASONS = new Set(['signed-out', 'signed-out-unconfirmed', 'missing', 'invalid']);
+
+// Outages, not endings: the login form asks the console again this often, by itself, and
+// resumes the session as soon as it is confirmed, without a reload.
+const SESSION_RETRY_REASONS = new Set(['unavailable', 'console-unreachable']);
+const LOGIN_RETRY_INTERVAL_MS = 10000;
+
+// What an action says while catalog-api cannot re-verify the session (the console is read-only).
+const READ_ONLY_ACTION_MESSAGE = 'catalog-api is unreachable, so the console is read-only: actions resume once it can verify your session again.';
 
 // One time range, shared by every history view, persisted across reloads.
 const RANGE_STORAGE_KEY = 'console_range';
@@ -326,6 +333,10 @@ class AdminDashboardState {
         this.signingOut = false;
         this.sessionWatch = null;
         this.sessionExpiryTimer = null;
+        // The login form's own retry after an outage (see SESSION_RETRY_REASONS).
+        this.loginRetryTimer = null;
+        // True while the console holds the session over a catalog-api outage: views stay, actions are disabled.
+        this.readOnly = false;
         this.queueDepthChart = null;
         this.responseTimeChart = null;
         this.auditLogPage = 1;
@@ -379,6 +390,7 @@ class AdminInteractions {
     set signingOut(value) { this.state.signingOut = value; }
     get sessionGeneration() { return this.state.sessionGeneration; }
     set sessionGeneration(value) { this.state.sessionGeneration = value; }
+    get readOnly() { return this.state.readOnly; }
     get refreshInterval() { return this.refreshSubscription.handle; }
     set refreshInterval(value) { this.refreshSubscription.handle = value; }
     get activeTab() { return this.state.activeTab; }
@@ -635,6 +647,7 @@ class AdminInteractions {
     showLogin(reason = null) {
         const wasSignedIn = this.signedIn;
         this.signedIn = false;
+        this.setReadOnly(false);
         this.stopSessionWatch();
         this.stopAutoRefresh();
         this.stopLedgerRetries();
@@ -650,6 +663,11 @@ class AdminInteractions {
             reasonEl.dataset.reason = reason || '';
             reasonEl.style.display = message ? 'block' : 'none';
         }
+        if (SESSION_RETRY_REASONS.has(reason)) {
+            this.scheduleLoginRetry();
+        } else {
+            this.stopLoginRetry();
+        }
         if (wasSignedIn) {
             document.dispatchEvent(new CustomEvent('console:signed-out'));
         }
@@ -657,6 +675,8 @@ class AdminInteractions {
 
     showPanel(session) {
         this.signedIn = true;
+        this.stopLoginRetry();
+        this.applySessionState(session);
         this.state.ledgerLoaded = false;
         document.getElementById('login-view').style.display = 'none';
         document.getElementById('console-view').style.display = 'block';
@@ -746,8 +766,82 @@ class AdminInteractions {
         const generation = this.sessionGeneration;
         const result = await this.checkSession();
         if (!this.ownsSession(generation)) return result;
-        if (!result.ok) this.endSession(result.reason === 'missing' ? 'invalid' : result.reason);
+        if (result.ok) {
+            this.applySessionState(result.session);
+        } else {
+            this.endSession(result.reason === 'missing' ? 'invalid' : result.reason);
+        }
         return result;
+    }
+
+    // The login form shown after an outage asks again by itself, and opens the console as soon
+    // as the session is confirmed. One check at a time: the next is scheduled when this one ends.
+    scheduleLoginRetry() {
+        this.stopLoginRetry();
+        this.state.loginRetryTimer = setTimeout(() => this.retryResume(), LOGIN_RETRY_INTERVAL_MS);
+    }
+
+    stopLoginRetry() {
+        if (this.state.loginRetryTimer) clearTimeout(this.state.loginRetryTimer);
+        this.state.loginRetryTimer = null;
+    }
+
+    async retryResume() {
+        this.state.loginRetryTimer = null;
+        if (this.signedIn || this.signingOut) return;
+        const generation = this.sessionGeneration;
+        const result = await this.checkSession();
+        // A sign-in, sign-out, or another check that settled things meanwhile wins.
+        if (generation !== this.sessionGeneration || this.signedIn || this.signingOut) return;
+        if (result.ok) {
+            this.showPanel(result.session);
+        } else {
+            // Still out: the reason stays (and the retry with it). The cookie gone: the session ended.
+            this.endSession(result.reason === 'missing' ? 'invalid' : result.reason);
+        }
+    }
+
+    // A session the console holds over a catalog-api outage (`verified: false`) is read-only
+    // until `grace_until`: the views stay, a banner says why, and every action is disabled.
+    applySessionState(session) {
+        this.setReadOnly(session?.verified === false, session?.grace_until ?? null);
+    }
+
+    setReadOnly(readOnly, graceUntil = null) {
+        this.state.readOnly = readOnly;
+        const banner = document.getElementById('session-read-only-banner');
+        if (banner) banner.hidden = !readOnly;
+        const detail = document.getElementById('session-read-only-detail');
+        if (detail) detail.textContent = readOnly ? this.readOnlyDetail(graceUntil) : '';
+        document.getElementById('console-view')?.toggleAttribute('data-read-only', readOnly);
+        this.applyActionState();
+    }
+
+    readOnlyDetail(graceUntil) {
+        const until = Date.parse(graceUntil ?? '');
+        const time = Number.isFinite(until)
+            ? ` until ${new Date(until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+            : '';
+        return `Your session cannot be re-verified, so the console stays open read-only${time}: `
+            + 'every action is disabled, and views served by catalog-api cannot load. '
+            + 'Everything resumes by itself once catalog-api answers again.';
+    }
+
+    // Every action button is disabled while read-only, or while its own request is in flight;
+    // the DLQ rows also stay disabled while their queue is empty.
+    applyActionState() {
+        for (const button of document.querySelectorAll('[data-console-action]:not([data-dlq-action])')) {
+            button.disabled = this.readOnly || button.dataset.busy === '1';
+            button.title = this.readOnly ? READ_ONLY_ACTION_MESSAGE : '';
+        }
+        this.updateDlqDepths();
+    }
+
+    // True (and says so) when an action must not run because the console is read-only.
+    refuseWhileReadOnly() {
+        if (!this.readOnly) return false;
+        this.showToast(READ_ONLY_ACTION_MESSAGE, 'error');
+        return true;
     }
 
     async onSessionCheckRequested() {
@@ -811,6 +905,7 @@ class AdminInteractions {
 
             if (response.ok) {
                 // The console set the session cookie; the body carries no bearer.
+                this.stopLoginRetry();
                 this.sessionGeneration += 1;
                 localStorage.removeItem(SIGNOUT_PENDING_KEY);
                 document.getElementById('login-password').value = '';
@@ -966,7 +1061,9 @@ class AdminExtractions extends AdminInteractions {
         const btnId = source === 'musicbrainz' ? 'trigger-musicbrainz-btn' : 'trigger-discogs-btn';
         const triggerBtn = document.getElementById(btnId);
         const spinner = document.getElementById('trigger-spinner');
+        if (this.refuseWhileReadOnly()) return;
 
+        triggerBtn.dataset.busy = '1';
         triggerBtn.disabled = true;
         spinner.style.display = 'inline-block';
 
@@ -992,7 +1089,8 @@ class AdminExtractions extends AdminInteractions {
         } catch {
             this.showToast('Connection error', 'error');
         } finally {
-            triggerBtn.disabled = false;
+            delete triggerBtn.dataset.busy;
+            triggerBtn.disabled = this.readOnly;
             spinner.style.display = 'none';
         }
     }
@@ -1085,6 +1183,7 @@ class AdminQueues extends AdminExtractions {
             const purgeBtn = document.createElement('button');
             purgeBtn.className = `${DLQ_ACTION_BUTTON} badge-error`;
             purgeBtn.dataset.dlqAction = 'purge';
+            purgeBtn.dataset.consoleAction = '';
             purgeBtn.addEventListener('click', () => this.purgeDlq(queue));
 
             const deleteIcon = document.createElement('span');
@@ -1097,6 +1196,7 @@ class AdminQueues extends AdminExtractions {
             const replayBtn = document.createElement('button');
             replayBtn.className = `${DLQ_ACTION_BUTTON} badge-running`;
             replayBtn.dataset.dlqAction = 'replay';
+            replayBtn.dataset.consoleAction = '';
             replayBtn.addEventListener('click', () => this.replayDlq(queue));
 
             const replayIcon = document.createElement('span');
@@ -1133,15 +1233,16 @@ class AdminQueues extends AdminExtractions {
             }
             const empty = this.dlqIsEmpty(depth);
             for (const button of row.querySelectorAll('[data-dlq-action]')) {
-                button.disabled = empty;
+                button.disabled = empty || this.readOnly;
                 const verb = button.dataset.dlqAction === 'purge' ? 'purge' : 'replay';
-                button.title = empty ? `${queue} is empty: nothing to ${verb}` : '';
+                button.title = this.readOnly ? READ_ONLY_ACTION_MESSAGE : (empty ? `${queue} is empty: nothing to ${verb}` : '');
                 button.setAttribute('aria-label', `${verb === 'purge' ? 'Purge' : 'Replay'} ${queue} (${this._dlqDepthText(depth)})`);
             }
         }
     }
 
     async purgeDlq(queue) {
+        if (this.refuseWhileReadOnly()) return;
         const depth = this.dlqDepth(queue);
         if (this.dlqIsEmpty(depth)) {
             this.showToast(`${queue} is empty: nothing to purge`, 'error');
@@ -1171,6 +1272,7 @@ class AdminQueues extends AdminExtractions {
     }
 
     async replayDlq(queue) {
+        if (this.refuseWhileReadOnly()) return;
         const depth = this.dlqDepth(queue);
         if (this.dlqIsEmpty(depth)) {
             this.showToast(`${queue} is empty: nothing to replay`, 'error');
@@ -3020,6 +3122,7 @@ class AdminContracts extends AdminServiceHealth {
     }
 
     async _eaGeneratePrompt() {
+        if (this.refuseWhileReadOnly()) return;
         const sel = document.getElementById('ea-version-select');
         const version = sel ? sel.value : '';
         if (!version) { this.showToast('Select a version first', 'error'); return; }
@@ -3108,6 +3211,7 @@ class AdminContracts extends AdminServiceHealth {
     }
 
     async _eaGenerateAiPrompt() {
+        if (this.refuseWhileReadOnly()) return;
         const sel = document.getElementById('ea-version-select');
         const version = sel ? sel.value : '';
         if (!version) { this.showToast('Select a version first', 'error'); return; }
@@ -3118,7 +3222,10 @@ class AdminContracts extends AdminServiceHealth {
         const spinner = document.getElementById('ea-ai-spinner');
 
         if (textarea) textarea.value = 'Analyzing violations with AI — this may take a moment...';
-        if (aiBtn) aiBtn.disabled = true;
+        if (aiBtn) {
+            aiBtn.dataset.busy = '1';
+            aiBtn.disabled = true;
+        }
         if (spinner) spinner.style.display = '';
 
         try {
@@ -3145,7 +3252,10 @@ class AdminContracts extends AdminServiceHealth {
             if (textarea) textarea.value = 'Error: connection failed.';
             this.showToast('Connection error', 'error');
         } finally {
-            if (aiBtn) aiBtn.disabled = false;
+            if (aiBtn) {
+                delete aiBtn.dataset.busy;
+                aiBtn.disabled = this.readOnly;
+            }
             if (spinner) spinner.style.display = 'none';
         }
     }

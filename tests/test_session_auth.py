@@ -40,6 +40,7 @@ from dashboard.session_auth import (
     WS_CLOSE_UNAUTHENTICATED,
     WS_TICKET_SCOPE_KEY,
     AdminSession,
+    GraceStore,
     SessionCache,
     TicketRedactingFilter,
     TicketStore,
@@ -848,6 +849,13 @@ class TestLogoutAlwaysReachesCatalogApi:
 
 
 class TestUnavailableClosesWith4503:
+    """Without a grace (turned off, or run out), an outage closes the socket with 4503, not 4401."""
+
+    @pytest.fixture(autouse=True)
+    def _no_grace(self, fake_catalog: FakeCatalogApi) -> None:
+        del fake_catalog  # configured first, so its reset does not restore the grace
+        gate.grace = GraceStore(0)
+
     def test_a_socket_opened_during_an_outage_closes_with_4503(self, client: TestClient, fake_catalog: FakeCatalogApi) -> None:
         token = fake_catalog.mint()
         ticket = client.post("/api/ws-ticket", headers=_bearer(token)).json()["ticket"]
@@ -869,6 +877,282 @@ class TestUnavailableClosesWith4503:
         ticket = client.post("/api/ws-ticket", headers=_bearer(token)).json()["ticket"]
         fake_catalog.revoke(token)
         assert _close_code(client, f"/ws?ticket={ticket}") == WS_CLOSE_UNAUTHENTICATED
+
+
+def _confirmed_then_down(client: TestClient, fake_catalog: FakeCatalogApi) -> str:
+    """A bearer catalog-api confirmed moments ago, then catalog-api goes down.
+
+    The positive cache is off, so every request after this asks catalog-api and meets the outage:
+    whatever still answers 200 is the grace, not the 30-second cache.
+    """
+    gate.cache = SessionCache(0)
+    token = fake_catalog.mint()
+    assert client.get("/api/session", headers=_bearer(token)).json()["verified"] is True
+    fake_catalog.outage = True
+    return token
+
+
+# Every state-changing route behind the session gate (the WebSocket ticket is a read: it opens the live feed).
+STATE_CHANGING_ROUTES = [
+    "/admin/api/extractions/trigger",
+    "/admin/api/extractions/trigger-musicbrainz",
+    "/admin/api/dlq/purge/groovemap-discogs-artists-dlq",
+    "/admin/api/dlq/replay/groovemap-discogs-artists-dlq",
+    "/admin/api/extraction-analysis/v1/prompt-context",
+    "/admin/api/extraction-analysis/v1/generate-ai-prompt",
+]
+
+
+class TestOutageGrace:
+    """A catalog-api outage keeps a session confirmed moments ago readable, briefly, and never writable."""
+
+    def test_a_recently_confirmed_session_keeps_every_read_through_an_outage(self, client: TestClient, fake_catalog: FakeCatalogApi) -> None:
+        token = _confirmed_then_down(client, fake_catalog)
+        for path in DATA_ROUTES:
+            response = client.get(path, headers=_bearer(token))
+            assert response.status_code == 200, path
+        assert client.get("/api/metrics", headers=_bearer(token)).json()["pipelines"], "the views still carry their data"
+        ticket = client.post("/api/ws-ticket", headers={**CONSOLE, **_bearer(token)})
+        assert ticket.status_code == 200
+        with client.websocket_connect(f"/ws?ticket={ticket.json()['ticket']}") as websocket:
+            assert websocket.receive_json()["type"] == "metrics_update"
+
+    def test_the_session_route_says_the_session_is_held_read_only_and_until_when(self, client: TestClient, fake_catalog: FakeCatalogApi) -> None:
+        token = _confirmed_then_down(client, fake_catalog)
+        body = client.get("/api/session", headers=_bearer(token)).json()
+        assert body["verified"] is False
+        grace_until = datetime.fromisoformat(body["grace_until"])
+        assert datetime.now(UTC) < grace_until <= datetime.now(UTC) + timedelta(seconds=session_auth.SESSION_GRACE_DEFAULT_SECONDS)
+        assert grace_until <= datetime.fromisoformat(body["expires_at"])
+
+        fake_catalog.outage = False
+        body = client.get("/api/session", headers=_bearer(token)).json()
+        assert body["verified"] is True
+        assert body["grace_until"] is None
+
+    @pytest.mark.parametrize("path", STATE_CHANGING_ROUTES)
+    def test_every_action_is_refused_read_only(self, client: TestClient, fake_catalog: FakeCatalogApi, path: str) -> None:
+        token = _confirmed_then_down(client, fake_catalog)
+        with patch("dashboard.admin_proxy._proxy_request") as proxied:
+            response = client.post(path, headers={**CONSOLE, **_bearer(token)}, json={"source": "discogs", "rules": []})
+        assert response.status_code == 503, path
+        assert response.json()["reason"] == "read-only"
+        assert "read-only" in response.json()["detail"]
+        proxied.assert_not_called()
+
+    def test_the_grace_ends_and_a_session_never_confirmed_gets_none(self, client: TestClient, fake_catalog: FakeCatalogApi) -> None:
+        now = [1000.0]
+        token = _confirmed_then_down(client, fake_catalog)
+        gate.grace._monotonic = lambda: now[0]
+        gate.grace._entries[session_auth.token_digest(token)] = (now[0], gate.grace._entries[session_auth.token_digest(token)][1])
+        now[0] += session_auth.SESSION_GRACE_DEFAULT_SECONDS - 1
+        assert client.get("/api/metrics", headers=_bearer(token)).status_code == 200
+        now[0] += 2
+        _assert_denied(client, _bearer(token), 503, "unavailable")
+        _assert_denied(client, _bearer(fake_catalog.mint()), 503, "unavailable")
+
+    @pytest.mark.parametrize("status", [502, 503, 504])
+    def test_a_down_catalog_api_status_is_an_outage(self, client: TestClient, fake_catalog: FakeCatalogApi, status: int) -> None:
+        gate.cache = SessionCache(0)
+        token = fake_catalog.mint()
+        client.get("/api/session", headers=_bearer(token))
+        gate.use_transport(httpx.MockTransport(lambda _request: httpx.Response(status)))
+        assert client.get("/api/session", headers=_bearer(token)).json()["verified"] is False
+
+    @pytest.mark.parametrize(
+        "error",
+        [httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError],
+    )
+    def test_an_unreachable_catalog_api_is_an_outage(self, client: TestClient, fake_catalog: FakeCatalogApi, error: type[httpx.RequestError]) -> None:
+        gate.cache = SessionCache(0)
+        token = fake_catalog.mint()
+        client.get("/api/session", headers=_bearer(token))
+
+        def refuse(request: httpx.Request) -> httpx.Response:
+            raise error("catalog-api is down", request=request)
+
+        gate.use_transport(httpx.MockTransport(refuse))
+        assert client.get("/api/session", headers=_bearer(token)).json()["verified"] is False
+
+    def test_waiting_for_the_consoles_own_pool_is_no_outage(self, client: TestClient, fake_catalog: FakeCatalogApi) -> None:
+        """A client can exhaust the console's 16 connections by flooding it; that must not open a grace."""
+        token = _confirmed_then_down(client, fake_catalog)
+
+        def pool_full(request: httpx.Request) -> httpx.Response:
+            raise httpx.PoolTimeout("no free connection", request=request)
+
+        gate.use_transport(httpx.MockTransport(pool_full))
+        _assert_denied(client, _bearer(token), 503, "unavailable")
+
+    def test_a_check_in_flight_across_a_logout_does_not_re_arm_the_grace(self, client: TestClient, fake_catalog: FakeCatalogApi) -> None:
+        gate.cache = SessionCache(30)
+        token = fake_catalog.mint()
+        expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+
+        def logout_lands_meanwhile(_request: httpx.Request) -> httpx.Response:
+            gate.forget(f"Bearer {token}")  # what POST /admin/api/logout does, while this check is in flight
+            return httpx.Response(200, json={"admin_id": "admin-1", "email": "admin@example.com", "expires_at": expires})
+
+        gate.use_transport(httpx.MockTransport(logout_lands_meanwhile))
+        assert client.get("/api/metrics", headers=_bearer(token)).status_code == 200, "it was live when asked"
+        key = session_auth.token_digest(token)
+        assert gate.cache.get(key) is None, "the stale answer does not refill the cache"
+        assert gate.grace.honour(key) is None, "nor re-arm the grace"
+        gate.use_transport(httpx.ASGITransport(app=fake_catalog.app))
+        fake_catalog.outage = True
+        _assert_denied(client, _bearer(token), 503, "unavailable")
+
+    @pytest.mark.parametrize(
+        "answer",
+        [httpx.Response(429), httpx.Response(500), httpx.Response(200, json={"admin_id": "a"})],
+        ids=["rate-limited", "server-error", "malformed"],
+    )
+    def test_an_answer_a_client_can_provoke_is_no_outage_and_ends_the_grace(
+        self, client: TestClient, fake_catalog: FakeCatalogApi, answer: httpx.Response
+    ) -> None:
+        """A per-token 429 is the obvious one: a thief could provoke it to outlast a revocation."""
+        token = _confirmed_then_down(client, fake_catalog)
+        gate.use_transport(httpx.MockTransport(lambda _request: answer))
+        _assert_denied(client, _bearer(token), 503, "unavailable")
+        gate.use_transport(httpx.ASGITransport(app=fake_catalog.app))
+        _assert_denied(client, _bearer(token), 503, "unavailable")
+
+    def test_an_invalid_answer_ends_the_grace(self, client: TestClient, fake_catalog: FakeCatalogApi) -> None:
+        token = _confirmed_then_down(client, fake_catalog)
+        fake_catalog.outage = False
+        fake_catalog.revoke(token)
+        _assert_denied(client, _bearer(token), 401, "invalid")
+        gate.invalid = session_auth.InvalidAnswers(0)  # forget the remembered answer; only the grace matters here
+        fake_catalog.outage = True
+        _assert_denied(client, _bearer(token), 503, "unavailable")
+
+    def test_logout_ends_the_grace(self, client: TestClient, fake_catalog: FakeCatalogApi) -> None:
+        token = _confirmed_then_down(client, fake_catalog)
+        with patch("dashboard.admin_proxy._proxy_request", side_effect=httpx.ConnectError("down")), pytest.raises(httpx.ConnectError):
+            client.post("/admin/api/logout", headers=_bearer(token))
+        _assert_denied(client, _bearer(token), 503, "unavailable")
+
+    def test_a_grace_of_zero_restores_fail_closed(self, client: TestClient, fake_catalog: FakeCatalogApi) -> None:
+        gate.grace = GraceStore(0)
+        token = _confirmed_then_down(client, fake_catalog)
+        _assert_denied(client, _bearer(token), 503, "unavailable")
+
+    def test_an_open_socket_keeps_its_feed_through_the_grace_and_closes_with_4503_when_it_ends(
+        self, client: TestClient, fake_catalog: FakeCatalogApi
+    ) -> None:
+        gate.grace = GraceStore(1.0)
+        token = fake_catalog.mint()
+        ticket = client.post("/api/ws-ticket", headers=_bearer(token)).json()["ticket"]
+        with patch("dashboard.dashboard._WS_SESSION_RECHECK_SECONDS", 0.1), client.websocket_connect(f"/ws?ticket={ticket}") as websocket:
+            websocket.receive_json()
+            fake_catalog.outage = True
+            started = time.monotonic()
+            closed = _receive_until_closed(websocket, within_seconds=5)
+        assert closed.code == session_auth.WS_CLOSE_UNAVAILABLE
+        assert time.monotonic() - started >= 0.5, "the socket kept its feed while the grace lasted"
+
+
+class TestGraceStore:
+    def test_the_grace_runs_from_the_last_confirmation_and_never_extends_itself(self) -> None:
+        now = [1000.0]
+        wall = [datetime(2026, 12, 15, 12, 0, tzinfo=UTC)]
+        store = GraceStore(300, monotonic=lambda: now[0], wall_clock=lambda: wall[0])
+        store.confirm("key", _session_until(wall[0] + timedelta(hours=1)))
+        first = store.honour("key")
+        assert first is not None and first.read_only
+        assert first.grace_until == wall[0] + timedelta(seconds=300)
+        now[0] += 200
+        wall[0] += timedelta(seconds=200)
+        again = store.honour("key")
+        assert again is not None and again.grace_until == first.grace_until, "honouring does not move the deadline"
+        now[0] += 100
+        wall[0] += timedelta(seconds=100)
+        assert store.honour("key") is None
+        assert len(store) == 0
+
+    def test_the_grace_never_outlives_the_session(self) -> None:
+        now = [1000.0]
+        wall = [datetime(2026, 12, 15, 12, 0, tzinfo=UTC)]
+        store = GraceStore(300, monotonic=lambda: now[0], wall_clock=lambda: wall[0])
+        expires = wall[0] + timedelta(seconds=60)
+        store.confirm("key", _session_until(expires))
+        held = store.honour("key")
+        assert held is not None and held.grace_until == expires
+        wall[0] += timedelta(seconds=60)
+        now[0] += 60
+        assert store.honour("key") is None
+
+    def test_a_confirmed_session_is_never_held_read_only(self) -> None:
+        assert _session().read_only is False
+        assert _session().usable_seconds() == pytest.approx(_session().seconds_left(), abs=1)
+
+    @pytest.mark.parametrize(("seconds", "expected"), [(0, 0.0), (-5, 0.0), (300, 300.0), (3600, session_auth.SESSION_GRACE_MAX_SECONDS)])
+    def test_the_grace_is_clamped_to_fifteen_minutes(self, seconds: float, expected: float) -> None:
+        assert GraceStore(seconds).grace_seconds == expected
+
+    def test_a_zero_grace_records_nothing(self) -> None:
+        store = GraceStore(0)
+        store.confirm("key", _session())
+        assert store.honour("key") is None
+        assert len(store) == 0
+
+    def test_the_store_is_bounded_and_drops_on_request(self) -> None:
+        store = GraceStore(300, max_entries=2)
+        for key in ("a", "b", "c"):
+            store.confirm(key, _session())
+        assert len(store) == 2
+        assert store.honour("a") is None
+        store.drop("b")
+        assert store.honour("b") is None
+        assert store.honour("c") is not None
+
+    def test_a_drop_wins_over_a_confirmation_taken_before_it(self) -> None:
+        store = GraceStore(300)
+        generation = store.generation("key")
+        store.drop("key")
+        store.confirm("key", _session(), generation)
+        assert store.honour("key") is None
+        store.confirm("key", _session(), store.generation("key"))
+        assert store.honour("key") is not None
+
+    def test_a_drop_pushed_out_of_the_record_still_wins(self) -> None:
+        """Flooding drops (each "invalid" bearer is one) must not make a dropped bearer look never dropped."""
+        store = GraceStore(300)
+        generation = store.generation("key")
+        store.drop("key")
+        with patch.object(session_auth, "_MAX_DROPS", 2):
+            for other in ("a", "b", "c"):
+                store.drop(other)
+        store.confirm("key", _session(), generation)
+        assert store.honour("key") is None
+        assert store.dropped_since("never-dropped", generation), "fails closed for every check taken before the eviction"
+        later = store.generation("key")
+        assert not store.dropped_since("never-dropped", later)
+        store.confirm("key", _session(), later)
+        assert store.honour("key") is not None
+
+    def test_the_store_refuses_a_non_finite_grace(self) -> None:
+        with pytest.raises(ValueError):
+            GraceStore(float("nan"))
+
+
+class TestGraceSecondsConfiguration:
+    @pytest.mark.parametrize("raw", ["nan", "inf", "-1", "five"])
+    def test_a_non_finite_negative_or_non_numeric_value_fails_startup(self, raw: str) -> None:
+        with pytest.raises(ValueError):
+            session_auth.grace_seconds_from_env(raw)
+
+    @pytest.mark.parametrize(("raw", "expected"), [(None, 300.0), ("", 300.0), ("0", 0.0), ("120", 120.0), ("3600", 3600.0)])
+    def test_finite_values_are_accepted_and_the_store_clamps_them(self, raw: str | None, expected: float) -> None:
+        assert session_auth.grace_seconds_from_env(raw) == expected
+
+    def test_the_console_reads_the_setting(self) -> None:
+        source = (Path(__file__).resolve().parents[1] / "dashboard" / "dashboard.py").read_text()
+        assert 'grace_seconds=grace_seconds_from_env(os.getenv("SESSION_GRACE_SECONDS"))' in source
+
+
+def _session_until(expires_at: datetime) -> AdminSession:
+    return AdminSession(admin_id="admin-1", email="admin@example.com", expires_at=expires_at)
 
 
 # The default, Secure cookie; the plain name exists only for SESSION_COOKIE_SECURE=false.

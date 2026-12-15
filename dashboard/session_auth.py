@@ -13,6 +13,15 @@ One shared HTTP client with a bounded connection pool, opened and closed by the 
 carries every check, so concurrent validations queue for a connection instead of opening
 unbounded sockets to catalog-api.
 
+An outage of catalog-api does not sign a working operator out. A bearer catalog-api confirmed
+within the last ``SESSION_GRACE_SECONDS`` (5 minutes by default, at most 15, never past the
+session's own expiry) is honoured read-only while catalog-api is down (no answer, or a 502,
+503, or 504; a 429, another error, or a malformed body ends the grace instead): the session it
+returns carries ``grace_until``, safe requests and the live feed go on, and every
+state-changing request is refused as ``read-only`` (503). The grace runs from the last
+confirmation, never from its own use, so it cannot extend itself; an "invalid" answer or a
+logout ends it at once. A bearer catalog-api never confirmed to this console gets no grace.
+
 The browser never holds the bearer where page script can read it. Signing in sets it as an
 HttpOnly, SameSite=Strict, Path=/ cookie (``SessionCookie``), Secure and ``__Host-``-prefixed
 unless the deployment explicitly turns that off for plain-HTTP access, and the console reads
@@ -43,8 +52,8 @@ import secrets
 import time
 from collections import OrderedDict
 from collections.abc import Callable  # noqa: TC003  # dataclass fields resolve annotations at runtime.
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -74,8 +83,14 @@ _VALIDATION_TIMEOUT_SECONDS = 5.0
 _MAX_CACHED_SESSIONS = 1024
 _MAX_OUTSTANDING_TICKETS = 4096
 _MAX_INVALID_ANSWERS = 4096
+_MAX_GRACE_ENTRIES = 1024
+_MAX_DROPS = 4096
 # How long catalog-api's "invalid" answer for one bearer is reused without asking again.
 INVALID_ANSWER_SECONDS = 10.0
+# How long after catalog-api last confirmed a bearer the console keeps honouring it, read-only,
+# while catalog-api cannot answer; ``SESSION_GRACE_SECONDS`` sets it, clamped to 0-15 minutes.
+SESSION_GRACE_DEFAULT_SECONDS = 300.0
+SESSION_GRACE_MAX_SECONDS = 900.0
 # The console polls one catalog-api route; a small pool is plenty and bounds concurrent checks.
 # Waiting for a free connection counts against the 5-second timeout, after which the check is
 # answered "unavailable".
@@ -93,37 +108,68 @@ SECURE_SESSION_COOKIE = f"__Host-{SESSION_COOKIE}"
 # Every state-changing request the console's own pages make carries this header with value "1".
 CONSOLE_REQUEST_HEADER = "X-GrooveMap-Console"
 _UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+# catalog-api (or the proxy in front of it) is down: the statuses that count as an outage for the grace.
+_OUTAGE_STATUSES = frozenset({502, 503, 504})
+# Transport failures that mean catalog-api itself is down: it refused, dropped, or never answered
+# the connection. Waiting for one of the console's own pooled connections (``PoolTimeout``) is not
+# among them: a client can provoke it by flooding the console, so it never opens a grace.
+_OUTAGE_ERRORS: tuple[type[httpx.HTTPError], ...] = (httpx.NetworkError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError)
 
-Reason = Literal["missing", "invalid", "unavailable"]
+Reason = Literal["missing", "invalid", "unavailable", "read-only"]
 
-_REJECTION_STATUS: dict[str, int] = {"missing": 401, "invalid": 401, "unavailable": 503}
+_REJECTION_STATUS: dict[str, int] = {"missing": 401, "invalid": 401, "unavailable": 503, "read-only": 503}
 _REJECTION_DETAIL: dict[str, str] = {
     "missing": "Sign in to use the operations console",
     "invalid": "Your admin session has expired or was revoked; sign in again",
-    "unavailable": "catalog-api could not verify your admin session; sign in again once it is reachable",
+    "unavailable": "catalog-api could not verify your admin session; the console resumes once it is reachable",
+    "read-only": "catalog-api is unreachable, so the console is read-only; actions resume once it can verify your session",
 }
 
 
 @dataclass(frozen=True)
 class AdminSession:
-    """A catalog-api admin session the console has confirmed live."""
+    """A catalog-api admin session the console has confirmed live.
+
+    ``grace_until`` is set only on a session honoured from an earlier confirmation while
+    catalog-api cannot answer: it is read-only, and only until then.
+    """
 
     admin_id: str
     email: str
     expires_at: datetime
+    grace_until: datetime | None = None
+
+    @property
+    def read_only(self) -> bool:
+        """True for a session held over a catalog-api outage rather than confirmed just now."""
+        return self.grace_until is not None
 
     def seconds_left(self, now: datetime | None = None) -> float:
         """Seconds until catalog-api stops honouring the session."""
         return (self.expires_at - (now or datetime.now(UTC))).total_seconds()
 
+    def usable_seconds(self, now: datetime | None = None) -> float:
+        """Seconds the console may keep honouring the session: its expiry, or its grace's end."""
+        now = now or datetime.now(UTC)
+        left = self.seconds_left(now)
+        if self.grace_until is not None:
+            left = min(left, (self.grace_until - now).total_seconds())
+        return left
+
 
 class SessionRejected(Exception):
-    """The request carries no session the console can honour."""
+    """The request carries no session the console can honour.
 
-    def __init__(self, reason: Reason) -> None:
+    ``outage`` marks an "unavailable" that means catalog-api is down or unreachable (no answer,
+    or a 502, 503, or 504): only that kind lets a recently confirmed session ride the grace. An
+    answer a client can provoke for one bearer, such as a per-token 429, never does.
+    """
+
+    def __init__(self, reason: Reason, *, outage: bool = False) -> None:
         """Record why the session was rejected."""
         super().__init__(reason)
         self.reason: Reason = reason
+        self.outage = outage
 
     @property
     def status_code(self) -> int:
@@ -144,6 +190,18 @@ def cache_seconds_from_env(raw: str | None) -> float:
     value = SESSION_CACHE_MAX_SECONDS if raw is None or not raw.strip() else float(raw)
     if not math.isfinite(value):
         raise ValueError(f"SESSION_CACHE_SECONDS must be a finite number of seconds, got {raw!r}")
+    return value
+
+
+def grace_seconds_from_env(raw: str | None) -> float:
+    """Parse ``SESSION_GRACE_SECONDS``; anything but a finite, non-negative number fails startup.
+
+    The value is clamped to at most ``SESSION_GRACE_MAX_SECONDS`` by the store; ``0`` turns the
+    grace off, so an outage denies every request as before.
+    """
+    value = SESSION_GRACE_DEFAULT_SECONDS if raw is None or not raw.strip() else float(raw)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"SESSION_GRACE_SECONDS must be a finite, non-negative number of seconds, got {raw!r}")
     return value
 
 
@@ -312,7 +370,7 @@ class TicketStore:
     def issue(self, session: AdminSession, token: str) -> tuple[str, float]:
         """Mint a ticket for ``session``; return it with its lifetime in seconds."""
         self._prune()
-        lifetime = max(min(self.ttl_seconds, session.seconds_left(self._wall_clock())), 0.0)
+        lifetime = max(min(self.ttl_seconds, session.usable_seconds(self._wall_clock())), 0.0)
         ticket = secrets.token_urlsafe(32)
         self._tickets[token_digest(ticket)] = (self._monotonic() + lifetime, TicketGrant(session=session, token=token))
         while len(self._tickets) > self.max_outstanding:
@@ -380,6 +438,88 @@ class InvalidAnswers:
             self._entries.popitem(last=False)
 
 
+class GraceStore:
+    """When catalog-api last confirmed each bearer, so an outage can honour it read-only for a while.
+
+    Keyed by token digest. The window runs from the last confirmation and is capped by the
+    session's own expiry; honouring a bearer from here never moves it.
+    """
+
+    def __init__(
+        self,
+        grace_seconds: float = SESSION_GRACE_DEFAULT_SECONDS,
+        *,
+        max_entries: int = _MAX_GRACE_ENTRIES,
+        monotonic: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        """Create an empty store whose grace lasts ``grace_seconds`` (clamped to 0-15 minutes)."""
+        if not math.isfinite(grace_seconds):
+            raise ValueError(f"session grace must be finite, got {grace_seconds!r}")
+        self.grace_seconds = min(max(grace_seconds, 0.0), SESSION_GRACE_MAX_SECONDS)
+        self.max_entries = max_entries
+        self._monotonic = monotonic
+        self._wall_clock = wall_clock
+        self._entries: OrderedDict[str, tuple[float, AdminSession]] = OrderedDict()
+        # A check in flight across a drop (a logout, an "invalid" answer) must not confirm the
+        # bearer again when it lands. Every drop takes the next value of one epoch that is never
+        # evicted; each key remembers the epoch of its last drop, oldest first and bounded. A key
+        # pushed out of that record counts as dropped for any check taken before the newest
+        # epoch evicted, so eviction can only fail closed.
+        self._epoch = 0
+        self._evicted_through = 0
+        self._dropped_at: OrderedDict[str, int] = OrderedDict()
+
+    def __len__(self) -> int:
+        """Number of confirmations held, including any whose grace has run out."""
+        return len(self._entries)
+
+    def generation(self, key: str) -> int:
+        """Take before asking catalog-api; pass to ``confirm`` so a drop meanwhile wins."""
+        del key  # one epoch for every key; the key is named for the reader
+        return self._epoch
+
+    def dropped_since(self, key: str, generation: int) -> bool:
+        """True when ``key`` was (or, its record evicted, may have been) dropped after ``generation``."""
+        dropped_at = self._dropped_at.get(key)
+        if dropped_at is None:
+            return self._evicted_through > generation
+        return dropped_at > generation
+
+    def confirm(self, key: str, session: AdminSession, generation: int | None = None) -> None:
+        """Record that catalog-api confirmed ``session`` just now, unless it was dropped meanwhile."""
+        if self.grace_seconds <= 0 or (generation is not None and self.dropped_since(key, generation)):
+            return
+        self._entries[key] = (self._monotonic(), session)
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+
+    def honour(self, key: str) -> AdminSession | None:
+        """The read-only session for ``key`` while its grace lasts, else None."""
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        confirmed_at, session = entry
+        remaining = confirmed_at + self.grace_seconds - self._monotonic()
+        now = self._wall_clock()
+        grace_until = min(now + timedelta(seconds=max(remaining, 0.0)), session.expires_at)
+        if grace_until <= now:
+            del self._entries[key]
+            return None
+        return replace(session, grace_until=grace_until)
+
+    def drop(self, key: str) -> None:
+        """End any grace for ``key``: catalog-api called it invalid, or it signed out."""
+        self._entries.pop(key, None)
+        self._epoch += 1
+        self._dropped_at[key] = self._epoch
+        self._dropped_at.move_to_end(key)
+        while len(self._dropped_at) > _MAX_DROPS:
+            _, evicted = self._dropped_at.popitem(last=False)
+            self._evicted_through = max(self._evicted_through, evicted)
+
+
 class SessionGate:
     """Validates bearers against catalog-api and issues WebSocket tickets."""
 
@@ -389,6 +529,7 @@ class SessionGate:
         self.cache = SessionCache()
         self.tickets = TicketStore()
         self.invalid = InvalidAnswers()
+        self.grace = GraceStore()
         self.transport: httpx.AsyncBaseTransport | None = None
         self._client: AsyncClient | None = None
 
@@ -398,6 +539,7 @@ class SessionGate:
         api_port: int,
         *,
         cache_seconds: float = SESSION_CACHE_MAX_SECONDS,
+        grace_seconds: float = SESSION_GRACE_DEFAULT_SECONDS,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         """Point the gate at catalog-api and reset its stores (called at import and in tests)."""
@@ -405,6 +547,7 @@ class SessionGate:
         self.cache = SessionCache(cache_seconds)
         self.tickets = TicketStore()
         self.invalid = InvalidAnswers()
+        self.grace = GraceStore(grace_seconds)
         self.use_transport(transport)
 
     def use_transport(self, transport: httpx.AsyncBaseTransport | None) -> None:
@@ -436,7 +579,9 @@ class SessionGate:
         """Return the live session for ``token``.
 
         ``fresh`` skips the positive cache and asks catalog-api, so a caller that must notice a
-        revocation promptly (an open WebSocket) never rides a cached answer.
+        revocation promptly (an open WebSocket) never rides a cached answer. When catalog-api
+        cannot answer, a bearer it confirmed within the grace window comes back read-only
+        (``grace_until`` set) instead of being refused.
         """
         key = token_digest(token)
         if not fresh:
@@ -445,22 +590,39 @@ class SessionGate:
                 return cached
         if self.invalid.holds(key):
             raise SessionRejected("invalid")
+        generation = self.grace.generation(key)
         try:
             session = await self._fetch_session(token)
         except SessionRejected as rejected:
             if rejected.reason == "invalid":
                 self.cache.evict(key)
                 self.invalid.add(key)
+                self.grace.drop(key)
+            elif not rejected.outage:
+                # catalog-api answered, just not usefully (a 429, a 500, a malformed body): that
+                # is not an outage, and it ends any grace rather than riding it.
+                self.grace.drop(key)
+            else:
+                held = self.grace.honour(key)
+                if held is not None:
+                    logger.warning("⚠️ catalog-api unreachable; honouring a recently confirmed admin session read-only", grace_until=held.grace_until)
+                    return held
             raise
+        if self.grace.dropped_since(key, generation):
+            # Signed out, or called invalid, while this check was in flight: the answer is stale,
+            # so it neither re-fills the cache nor re-arms the grace.
+            return session
         self.cache.put(key, session)
+        self.grace.confirm(key, session, generation)
         return session
 
     def forget(self, authorization: str | None) -> None:
-        """Drop everything held for a bearer after logout: cached session and open tickets."""
+        """Drop everything held for a bearer after logout: cached session, grace, and open tickets."""
         token = bearer_token(authorization)
         if token is not None:
             key = token_digest(token)
             self.cache.evict(key)
+            self.grace.drop(key)
             self.tickets.purge(key)
 
     async def _get(self, url: str, token: str) -> httpx.Response:
@@ -477,13 +639,13 @@ class SessionGate:
             response = await self._get(url, token)
         except httpx.HTTPError as exc:
             logger.warning("⚠️ catalog-api unreachable for admin-session validation", url=url, error=describe_exception(exc))
-            raise SessionRejected("unavailable") from exc
+            raise SessionRejected("unavailable", outage=isinstance(exc, _OUTAGE_ERRORS)) from exc
 
         if response.status_code in {401, 403}:
             raise SessionRejected("invalid")
         if response.status_code != 200:
             logger.warning("⚠️ catalog-api could not validate an admin session", status=response.status_code)
-            raise SessionRejected("unavailable")
+            raise SessionRejected("unavailable", outage=response.status_code in _OUTAGE_STATUSES)
 
         session = _parse_session(response)
         if session is None:
@@ -512,8 +674,14 @@ gate = SessionGate()
 
 
 async def require_session(request: Request) -> AdminSession:
-    """FastAPI dependency: the request's live admin session, or a SessionRejected response."""
+    """FastAPI dependency: the request's live admin session, or a SessionRejected response.
+
+    A session held over a catalog-api outage reads only: a state-changing request is refused
+    as ``read-only`` until catalog-api confirms the session again.
+    """
     session, _ = await gate.validate(request_authorization(request))
+    if session.read_only and request.method in _UNSAFE_METHODS:
+        raise SessionRejected("read-only")
     return session
 
 

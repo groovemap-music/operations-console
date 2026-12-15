@@ -78,7 +78,7 @@ it asks `catalog-api` (`GET /api/admin/auth/session`) whether the bearer is live
 yes for at most 30 seconds. A 401 or 403 from `catalog-api` (missing, expired, revoked,
 password-changed, or non-admin token) is answered `401` with `"reason": "invalid"`; a
 `catalog-api` error or an unreachable `catalog-api` is answered `503` with
-`"reason": "unavailable"`.
+`"reason": "unavailable"`, unless the session is in its outage grace (below).
 
 An `invalid` answer for a bearer is reused for 10 seconds, so the same dead bearer is not
 re-checked on every request; an `unavailable` answer is never reused. Every check goes through
@@ -88,8 +88,8 @@ No client is ever locked out by address.
 
 The console returns to the login form, with the reason shown above it, when you sign out, when
 the session expires or is revoked while the console is open, and when `catalog-api` cannot be
-reached to confirm it. The open console re-checks its session every 15 seconds and just after
-the session's expiry. Signing out always reaches `catalog-api`, even when the console cannot
+reached to confirm it once the [outage grace](#when-catalog-api-is-down) is over. The open
+console re-checks its session every 15 seconds and just after the session's expiry. Signing out always reaches `catalog-api`, even when the console cannot
 confirm the session itself. Whatever `catalog-api` answers, it clears the session cookie and
 drops the console's cached copy of the session and every outstanding WebSocket ticket for it.
 If the console itself cannot be reached, the next load of the page signs out again before it
@@ -98,8 +98,8 @@ resumes anything. The login form says
 other answer, or none, is reported as an unconfirmed sign-out, because the session may still be
 valid until it expires. The browser loses the session either way. A session that expires, or
 that `catalog-api` calls invalid, clears the cookie too, but a `catalog-api` outage leaves the
-cookie in place, so a reload resumes the session once it is back. A session revoked elsewhere
-stops working for HTTP requests within the 30-second cache window. Older consoles kept the
+cookie in place, so the login form resumes the session by itself once it is back. A session
+revoked elsewhere stops working for HTTP requests within the 30-second cache window. Older consoles kept the
 bearer in the browser's `localStorage`. The first load of this console signs that bearer out at
 `catalog-api` and removes it, so you sign in again once.
 
@@ -110,7 +110,7 @@ bypassing the cache. A missing, reused, expired, or logged-out ticket is closed 
 `4401`, as is an open socket whose session stops being valid: the socket asks `catalog-api`
 again, bypassing the cache, on a fixed 30-second schedule and at the session's expiry, so a
 revocation closes it within 30 seconds. When `catalog-api` cannot answer for the socket's
-session, it is closed with `4503` instead; the browser keeps the session and retries the socket
+session, the socket keeps its feed while the outage grace lasts and is closed with `4503` after; the browser keeps the session and retries the socket
 after 5 seconds, doubling the wait up to 60 seconds and resetting it once a socket delivers data.
 Every reconnect waits on that backoff, so a refused socket never turns into a reconnect loop.
 The console never expects frames from the browser; any it receives are discarded and cannot
@@ -118,6 +118,32 @@ delay a re-check. The
 console removes the ticket from the request's query string before its access log or request
 spans read it and redacts it from server log lines, but a reverse proxy in front of the console
 keeps its own access log: configure it not to log query strings for `/ws`.
+
+### When catalog-api is down
+
+An outage of `catalog-api` does not take the console away. A session `catalog-api` confirmed
+within the last 5 minutes (`SESSION_GRACE_SECONDS`, see
+[configuration](configuration.md); never past the session's own expiry) stays open
+**read-only** while `catalog-api` cannot be reached or answers 502, 503, or 504:
+
+- The Overview, its live feed, the queue and datastore views, and the history tabs keep working.
+  Views whose data comes from `catalog-api` itself (extractions, users, audit log, ledger,
+  extraction analysis) cannot load until it is back.
+- A banner across the top says the console is read-only, and until when.
+- Every action (triggering an extraction, replaying or purging a DLQ, generating a prompt) is
+  disabled, and the console refuses any state-changing request with `503` and
+  `"reason": "read-only"`, because it cannot confirm the session is still valid.
+- `GET /api/session` answers `"verified": false` with `"grace_until"`; once `catalog-api`
+  confirms the session again the banner goes and the actions come back, within 15 seconds.
+
+The grace runs from the last time `catalog-api` confirmed the session, so it cannot extend
+itself. A `429`, another error, or a malformed answer from `catalog-api` is not an outage: it
+ends the grace at once, as does a session `catalog-api` calls invalid and signing out. A session
+the console never confirmed (for example after the console itself restarted) gets no grace.
+
+When the grace is over, the console shows the login form with the reason. That form keeps
+checking by itself every 10 seconds and opens the console again, without a reload, as soon as
+`catalog-api` confirms the session; the same happens when the console itself was unreachable.
 
 ## Reading the Overview
 
