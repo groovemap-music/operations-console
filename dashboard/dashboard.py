@@ -64,6 +64,7 @@ from dashboard.progress import router as progress_router
 from dashboard.queue_metrics import RateTracker, parse_queue_samples, scrape_params
 from dashboard.readings import Reading, read_until
 from dashboard.session_auth import (
+    WS_CLOSE_POLICY_VIOLATION,
     WS_CLOSE_UNAUTHENTICATED,
     WS_CLOSE_UNAVAILABLE,
     WS_TICKET_SCOPE_KEY,
@@ -73,6 +74,7 @@ from dashboard.session_auth import (
     cookie_secure_from_env,
     grace_seconds_from_env,
     install_ticket_redaction,
+    origin_matches_host,
     request_authorization,
     require_console_request,
     require_session,
@@ -1259,6 +1261,13 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     console never expects client frames; any that arrive are discarded and cannot postpone a
     re-check.
     """
+    origin = websocket.headers.get("origin")
+    if not origin_matches_host(origin, websocket.headers.get("host")):
+        # Refused before accept (a 403 handshake) and before the ticket is redeemed, so a page on
+        # another origin gets nothing and cannot spend the ticket. Only the origin is logged.
+        logger.warning("WebSocket refused: Origin %r does not match the Host", (origin or "")[:200])
+        await websocket.close(code=WS_CLOSE_POLICY_VIOLATION)
+        return
     grant = session_gate.tickets.redeem(websocket.scope.get(WS_TICKET_SCOPE_KEY))
     await websocket.accept()
     if grant is None:

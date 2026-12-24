@@ -123,6 +123,11 @@ delay a re-check. The
 console removes the ticket from the request's query string before its access log or request
 spans read it and redacts it from server log lines, but a reverse proxy in front of the console
 keeps its own access log: configure it not to log query strings for `/ws`.
+The console also refuses a socket whose `Origin` header is missing or names a different host or
+port than the `Host` it was sent to (close code `1008`, before the ticket is spent), so a page on
+another origin cannot read the feed even with a ticket. The refused origin is logged at warning
+level; behind a reverse proxy, keep the browser's `Host` and `Origin` (see
+[configuration](configuration.md#admin-session-cookie-and-reverse-proxies)).
 
 ### When catalog-api is down
 

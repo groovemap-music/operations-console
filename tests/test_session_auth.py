@@ -37,6 +37,7 @@ from starlette.websockets import WebSocketDisconnect
 from dashboard import session_auth
 from dashboard.dashboard import ConsoleApp, install_cors
 from dashboard.session_auth import (
+    WS_CLOSE_POLICY_VIOLATION,
     WS_CLOSE_UNAUTHENTICATED,
     WS_TICKET_SCOPE_KEY,
     AdminSession,
@@ -333,6 +334,44 @@ class TestWebSocketTickets:
         with client.websocket_connect(f"/ws?ticket={body['ticket']}") as websocket:
             assert websocket.receive_json()["type"] == "metrics_update"
 
+    def _ticket(self, client: TestClient, fake_catalog: FakeCatalogApi) -> str:
+        return client.post("/api/ws-ticket", headers=_bearer(fake_catalog.mint())).json()["ticket"]
+
+    def test_a_foreign_origin_is_refused_and_receives_nothing(
+        self, client: TestClient, fake_catalog: FakeCatalogApi, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        ticket = self._ticket(client, fake_catalog)
+        with (
+            caplog.at_level("WARNING"),
+            pytest.raises(WebSocketDisconnect) as refused,
+            client.websocket_connect(f"/ws?ticket={ticket}", headers={"origin": "https://evil.example"}),
+        ):
+            pytest.fail("the handshake must not complete")
+        assert refused.value.code == WS_CLOSE_POLICY_VIOLATION
+        assert "https://evil.example" in caplog.text
+        assert ticket not in caplog.text
+        # The refused attempt did not spend the ticket: the console's own page still opens.
+        with client.websocket_connect(f"/ws?ticket={ticket}") as websocket:
+            assert websocket.receive_json()["type"] == "metrics_update"
+
+    def test_a_missing_origin_is_refused(self, client: TestClient, fake_catalog: FakeCatalogApi) -> None:
+        ticket = self._ticket(client, fake_catalog)
+        with pytest.raises(WebSocketDisconnect) as refused, client.bare_websocket_connect(f"/ws?ticket={ticket}"):
+            pytest.fail("the handshake must not complete")
+        assert refused.value.code == WS_CLOSE_POLICY_VIOLATION
+
+    def test_a_same_host_origin_on_another_port_is_refused(self, client: TestClient, fake_catalog: FakeCatalogApi) -> None:
+        ticket = self._ticket(client, fake_catalog)
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect(f"/ws?ticket={ticket}", headers={"origin": "http://testserver:3000"}):
+            pytest.fail("the handshake must not complete")
+
+    def test_the_origin_the_proxy_passes_through_connects(self, client: TestClient, fake_catalog: FakeCatalogApi) -> None:
+        # A TLS-terminating proxy keeps the browser's Host and Origin; the console itself sees plain ws.
+        ticket = self._ticket(client, fake_catalog)
+        headers = {"host": "console.example.com", "origin": "https://console.example.com"}
+        with client.websocket_connect(f"/ws?ticket={ticket}", headers=headers) as websocket:
+            assert websocket.receive_json()["type"] == "metrics_update"
+
     def test_a_reused_ticket_is_closed_with_4401(self, client: TestClient, fake_catalog: FakeCatalogApi) -> None:
         ticket = client.post("/api/ws-ticket", headers=_bearer(fake_catalog.mint())).json()["ticket"]
         with client.websocket_connect(f"/ws?ticket={ticket}") as websocket:
@@ -504,7 +543,7 @@ class TestTicketNeverLogged:
             async def open_feed() -> str:
                 async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as http:
                     ticket: str = (await http.post("/api/ws-ticket", headers=_bearer(token))).json()["ticket"]
-                async with websockets.connect(f"ws://127.0.0.1:{port}/ws?ticket={ticket}") as feed:
+                async with websockets.connect(f"ws://127.0.0.1:{port}/ws?ticket={ticket}", origin=f"http://127.0.0.1:{port}") as feed:
                     await feed.recv()
                 return ticket
 

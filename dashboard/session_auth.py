@@ -75,6 +75,7 @@ logger = structlog.get_logger(__name__)
 
 SESSION_CACHE_MAX_SECONDS = 30.0
 WS_TICKET_SECONDS = 30.0
+WS_CLOSE_POLICY_VIOLATION = 1008
 WS_CLOSE_UNAUTHENTICATED = 4401
 # catalog-api could not answer for the socket's session; the browser backs off and retries.
 WS_CLOSE_UNAVAILABLE = 4503
@@ -685,6 +686,19 @@ async def require_session(request: Request) -> AdminSession:
     return session
 
 
+def origin_matches_host(origin: str | None, host: str | None) -> bool:
+    """Whether an ``Origin`` header names the host (and port) the request was sent to.
+
+    A missing or ``null`` Origin, a missing Host, or any other host fails. The scheme is not
+    compared: the console cannot tell a TLS-terminating proxy from plain HTTP (see
+    ``cookie_secure_from_env``), and the browser's own Host is what a proxy must pass through.
+    """
+    if not origin or not host:
+        return False
+    parts = urlsplit(origin)
+    return parts.scheme in {"http", "https"} and bool(parts.netloc) and parts.netloc.lower() == host.lower()
+
+
 def _same_origin(request: Request) -> bool:
     """Whether a browser sent ``request`` from the console's own origin, as far as it says.
 
@@ -699,8 +713,7 @@ def _same_origin(request: Request) -> bool:
     origin = request.headers.get("origin")
     if origin is None:
         return True
-    host = request.headers.get("host")
-    return host is not None and urlsplit(origin).netloc.lower() == host.lower()
+    return origin_matches_host(origin, request.headers.get("host"))
 
 
 async def require_console_request(request: Request) -> None:

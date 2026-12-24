@@ -176,7 +176,12 @@ Behind a reverse proxy:
 - **Path.** Serve the console at the root of its own host name. The cookie is set on `Path=/`,
   and the page calls absolute `/api` and `/admin/api` paths, so a path prefix is not supported.
 - **WebSocket.** Forward `/ws` with its `Upgrade` headers, and do not log its query string (see
-  the [admin guide](admin-guide.md#signing-in-to-the-console)).
+  the [admin guide](admin-guide.md#signing-in-to-the-console)). Also pass the browser's `Origin`
+  and `Host` through unchanged: the console refuses a socket (close `1008`, before the ticket is
+  spent) whose `Origin` is missing or whose host and port differ from the `Host` it was sent to,
+  and logs the refused origin at warning level. It needs no setting, and it does not compare the
+  scheme, because the console cannot tell a TLS-terminating proxy from plain HTTP. A proxy that
+  rewrites `Host` makes every live feed fail until it keeps the browser's `Host`.
 
 ## HTTP, logging, source, and telemetry
 
