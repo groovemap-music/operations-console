@@ -181,7 +181,9 @@ class DatabaseInfo(BaseModel):
 
     name: str
     status: str
-    connection_count: int
+    # None when the datastore was not measured: it did not answer, or it does not report the figure
+    # (Neo4j). Never a stand-in 0 or 1, which would read as a real count.
+    connection_count: int | None
     size: str | None
     error: str | None
     answered_at: datetime | None = None  # when the figures were read; None when the datastore never answered
@@ -343,6 +345,25 @@ def _topology_pipelines() -> list[dict[str, Any]]:
 def _sample_time() -> float:
     """When a queue sample was taken, in monotonic seconds: the clock the rates are computed against."""
     return time.monotonic()
+
+
+def _reported_status(data: dict[str, Any]) -> tuple[str, str | None]:
+    """The status a health answer reports, and the error to show beside it.
+
+    A 200 is only proof the service answered, not that it is healthy: an answer with no status, or
+    one that is not a string, is ``unknown``.
+    """
+    status = data.get("status")
+    if isinstance(status, str) and status:
+        return status, None
+    return "unknown", "health answer has no status"
+
+
+def _database_size(raw_bytes: int | None) -> str | None:
+    """PostgreSQL's size as "2.00 GB" or "100 MB"; None when it was not measured."""
+    if raw_bytes is None:
+        return None
+    return f"{raw_bytes / 1024**3:,.2f} GB" if raw_bytes >= 1024**3 else f"{raw_bytes / 1024**2:,.0f} MB"
 
 
 def _type_list(value: Any) -> list[str] | None:
@@ -612,7 +633,7 @@ class DashboardApp:
         return DatabaseInfo(
             name=last.name if last is not None else name,
             status="unhealthy",
-            connection_count=last.connection_count if last is not None and healthy else 0,
+            connection_count=last.connection_count if last is not None and healthy else None,
             size=last.size if last is not None and healthy else None,
             error=f"no answer for {silent:.0f} s",
             answered_at=last.answered_at if last is not None else None,
@@ -632,7 +653,8 @@ class DashboardApp:
             services=services,
             queues=queues or [],
             queues_available=queues is not None,
-            down=all(service.status == "unknown" for service in services),
+            # Down means no service answered: one that answered without a status is unknown, but it was seen.
+            down=all(service.status == "unknown" and service.last_seen is None for service in services),
         )
 
     @staticmethod
@@ -695,13 +717,14 @@ class DashboardApp:
                     )
 
                 data = response.json()
+                status, error = _reported_status(data)
                 return ServiceStatus(
                     name=name,
-                    status=data.get("status", "healthy"),
+                    status=status,
                     last_seen=datetime.now(UTC),
                     current_task=data.get("current_task"),
                     progress=data.get("progress"),
-                    error=None,
+                    error=error,
                     extraction_progress=data.get("extraction_progress"),
                     last_extraction_time=data.get("last_extraction_time"),
                     awaiting_extraction_complete=_type_list(data.get("awaiting_extraction_complete")),
@@ -784,15 +807,16 @@ class DashboardApp:
                             (self.config.postgres_database,),
                         )
                         result = await cur.fetchone()
-                        connection_count = result[0] if result else 0
+                        connection_count: int | None = result[0] if result else None
 
                         await cur.execute(
                             "SELECT pg_database_size(%s)",
                             (self.config.postgres_database,),
                         )
                         result = await cur.fetchone()
-                        raw_bytes = result[0] if result else 0
-                db_size = f"{raw_bytes / 1024**3:,.2f} GB" if raw_bytes >= 1024**3 else f"{raw_bytes / 1024**2:,.0f} MB"
+                        # pg_database_size is NULL for a database that does not exist: not measured, not 0 MB.
+                        raw_bytes: int | None = result[0] if result else None
+                db_size = _database_size(raw_bytes)
                 return DatabaseInfo(
                     name="PostgreSQL",
                     status="healthy",
@@ -803,7 +827,9 @@ class DashboardApp:
                 )
             except Exception as e:
                 poll.failed(e)
-                return DatabaseInfo(name="PostgreSQL", status="unhealthy", connection_count=0, size=None, error=str(e), answered_at=datetime.now(UTC))
+                return DatabaseInfo(
+                    name="PostgreSQL", status="unhealthy", connection_count=None, size=None, error=str(e), answered_at=datetime.now(UTC)
+                )
 
     async def read_neo4j(self) -> DatabaseInfo | None:
         """Read Neo4j's graph size; any failure is an unhealthy reading with its error. None without a driver."""
@@ -846,14 +872,16 @@ class DashboardApp:
                 return DatabaseInfo(
                     name="Neo4j",
                     status="healthy",
-                    connection_count=1,  # Neo4j doesn't expose this easily
+                    # Not measured. dbms.listConnections() shows a non-admin role only its own
+                    # connection, so its count would be a fabricated 1; null renders as "—".
+                    connection_count=None,
                     size=size,
                     error=None,
                     answered_at=datetime.now(UTC),
                 )
             except Exception as e:
                 poll.failed(e)
-                return DatabaseInfo(name="Neo4j", status="unhealthy", connection_count=0, size=None, error=str(e), answered_at=datetime.now(UTC))
+                return DatabaseInfo(name="Neo4j", status="unhealthy", connection_count=None, size=None, error=str(e), answered_at=datetime.now(UTC))
 
     async def broadcast_metrics(self, metrics: SystemMetrics) -> None:
         """Broadcast metrics to all connected websockets."""

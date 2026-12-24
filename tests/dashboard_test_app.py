@@ -153,7 +153,7 @@ class MockDashboardApp(DashboardApp):
 
     async def read_neo4j(self) -> console.DatabaseInfo | None:
         """A fixed, healthy Neo4j reading."""
-        return console.DatabaseInfo(name="Neo4j", status="healthy", connection_count=1, size="1,000 nodes, 5,000 relationships", error=None)
+        return console.DatabaseInfo(name="Neo4j", status="healthy", connection_count=None, size="1,000 nodes, 5,000 relationships", error=None)
 
 
 def _lifespan(include_musicbrainz: bool, parked_marker: bool = False) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
