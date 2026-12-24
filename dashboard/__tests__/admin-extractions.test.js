@@ -80,6 +80,7 @@ describe('extraction history rows', () => {
             app.showToast = vi.fn();
             app.loadExtractions = vi.fn(async () => {});
             app.authFetch = vi.fn(async () => ({ ok: true }));
+            vi.stubGlobal('confirm', vi.fn(() => true));
             await app.triggerExtraction(source);
             const [url, init] = app.authFetch.mock.calls[0];
             expect(url).toBe(endpoint);
@@ -87,4 +88,45 @@ describe('extraction history rows', () => {
             expect(JSON.parse(init.body)).toEqual({ source });
         },
     );
+
+    describe('trigger confirmation', () => {
+        beforeEach(() => {
+            for (const id of ['trigger-discogs-btn', 'trigger-musicbrainz-btn']) {
+                const btn = document.createElement('button');
+                btn.id = id;
+                document.body.appendChild(btn);
+            }
+            const spinner = document.createElement('span');
+            spinner.id = 'trigger-spinner';
+            document.body.appendChild(spinner);
+            app.showToast = vi.fn();
+            app.loadExtractions = vi.fn(async () => {});
+            app.authFetch = vi.fn(async () => ({ ok: true }));
+        });
+
+        it.each([['discogs', 'Discogs', 'MusicBrainz'], ['musicbrainz', 'MusicBrainz', 'Discogs']])(
+            'asks before triggering %s, names it, and sends nothing until confirmed',
+            async (source, name, other) => {
+                let sentWhenAsked = null;
+                const confirmFn = vi.fn(() => {
+                    sentWhenAsked = app.authFetch.mock.calls.length;
+                    return true;
+                });
+                vi.stubGlobal('confirm', confirmFn);
+                await app.triggerExtraction(source);
+                expect(confirmFn).toHaveBeenCalledTimes(1);
+                expect(confirmFn.mock.calls[0][0]).toContain(name);
+                expect(confirmFn.mock.calls[0][0]).not.toContain(other);
+                expect(sentWhenAsked).toBe(0);
+                expect(app.authFetch).toHaveBeenCalledTimes(1);
+            },
+        );
+
+        it.each(['discogs', 'musicbrainz'])('cancelling the %s confirm sends nothing', async (source) => {
+            vi.stubGlobal('confirm', vi.fn(() => false));
+            await app.triggerExtraction(source);
+            expect(app.authFetch).not.toHaveBeenCalled();
+            expect(document.getElementById(`trigger-${source}-btn`).disabled).toBe(false);
+        });
+    });
 });
