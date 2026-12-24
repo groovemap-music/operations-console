@@ -33,6 +33,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.datastructures import MutableHeaders
 
 from dashboard import telemetry as console_telemetry
 from dashboard.admin_proxy import configure as configure_admin_proxy
@@ -967,6 +968,37 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         shutdown_telemetry()
 
 
+# Content-Security-Policy for the console's own pages: one origin serves every script, style, font, image
+# and the live WebSocket, so nothing is allowed from elsewhere. Scripts are all static files (the theme
+# bootstrap is /theme.js), so there is no 'unsafe-inline' or 'unsafe-eval' for scripts. Styles keep
+# 'unsafe-inline' because the page carries style attributes and a <style> block, and the charts set
+# styles from script. `frame-ancestors 'none'` stops any site framing the console.
+CONTENT_SECURITY_POLICY = "; ".join(
+    (
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data:",
+        "font-src 'self'",
+        "connect-src 'self'",
+        "manifest-src 'self'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+    )
+)
+
+# Set on every HTTP response, pages, API, static files and errors alike. X-Frame-Options backs up
+# frame-ancestors for older browsers.
+SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
+
 class ConsoleApp(FastAPI):
     """FastAPI app that takes the WebSocket ticket out of the query string before anything reads it.
 
@@ -976,9 +1008,21 @@ class ConsoleApp(FastAPI):
     """
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        """Strip the ticket, then serve the request."""
+        """Strip the ticket, then serve the request with the security headers on every HTTP response."""
         take_ws_ticket(scope)
-        await super().__call__(scope, receive, send)
+        if scope["type"] != "http":
+            await super().__call__(scope, receive, send)
+            return
+
+        async def send_with_security_headers(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(raw=list(message.get("headers", [])))
+                for name, value in SECURITY_HEADERS.items():
+                    headers[name] = value
+                message = {**message, "headers": headers.raw}
+            await send(message)
+
+        await super().__call__(scope, receive, send_with_security_headers)
 
 
 install_ticket_redaction()
@@ -1305,6 +1349,7 @@ def main() -> None:  # pragma: no cover
         host="0.0.0.0",  # noqa: S104  # nosec B104
         port=8003,
         reload=False,
+        server_header=False,
         log_level=os.getenv("LOG_LEVEL", "INFO").lower(),
     )
 

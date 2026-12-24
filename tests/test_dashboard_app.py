@@ -1734,6 +1734,7 @@ class TestMainEntryPoint:
             host="0.0.0.0",  # noqa: S104
             port=8003,
             reload=False,
+            server_header=False,
             log_level="info",
         )
 
