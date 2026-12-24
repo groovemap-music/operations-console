@@ -1448,7 +1448,27 @@ class AdminQueues extends AdminExtractions {
     }
 }
 
+// The tables each tab fills from one upstream call: [body id, column count].
+const USER_TABLES = [['registrations-body', 3]];
+const STORAGE_TABLES = [['neo4j-nodes-body', 2], ['neo4j-rels-body', 2], ['postgres-tables-body', 4], ['valkey-keys-body', 2]];
+const LOAD_UNREACHABLE = 'could not reach the console server';
+
 class AdminServices extends AdminQueues {
+
+    // A failed read says what failed and by whom: the service name and status only, never the
+    // upstream body. Tables still on "Loading..." (or a notice from an earlier failed try) take
+    // the message; a table already holding data keeps it.
+    _failLoad(tables, errorEl, errorMsgEl, what, cause) {
+        const message = `${what} could not be loaded: ${cause}`;
+        this._showInlineError(errorEl, errorMsgEl, message);
+        for (const [id, columns] of tables) {
+            const tbody = document.getElementById(id);
+            if (!tbody) continue;
+            if (tbody.textContent.trim() !== 'Loading...' && tbody.dataset.loadFailed !== '1') continue;
+            tbody.replaceChildren(_emptyRow(columns, message));
+            tbody.dataset.loadFailed = '1';
+        }
+    }
 
     async fetchUserStats() {
         const loadingEl = document.getElementById('users-loading');
@@ -1460,12 +1480,12 @@ class AdminServices extends AdminQueues {
         try {
             const response = await this.authFetch('/admin/api/users/stats');
             if (!response.ok) {
-                const err = await response.json().catch(() => ({}));
-                this._showInlineError(errorEl, errorMsgEl, err.detail || `Error ${response.status}`);
+                this._failLoad(USER_TABLES, errorEl, errorMsgEl, 'User statistics', `catalog-api answered ${response.status}`);
                 return;
             }
 
             const data = await response.json();
+            for (const [id] of USER_TABLES) delete document.getElementById(id)?.dataset.loadFailed;
 
             this._setText('stat-total-users', data.total_users != null ? Number(data.total_users).toLocaleString() : '—');
             this._setText('stat-active-7d', data.active_7d != null ? Number(data.active_7d).toLocaleString() : '—');
@@ -1500,7 +1520,7 @@ class AdminServices extends AdminQueues {
                 }
             }
         } catch {
-            this._showInlineError(errorEl, errorMsgEl, 'Failed to load user stats');
+            this._failLoad(USER_TABLES, errorEl, errorMsgEl, 'User statistics', LOAD_UNREACHABLE);
         } finally {
             if (loadingEl) loadingEl.style.display = 'none';
         }
@@ -1540,17 +1560,17 @@ class AdminServices extends AdminQueues {
         try {
             const response = await this.authFetch('/admin/api/storage');
             if (!response.ok) {
-                const err = await response.json().catch(() => ({}));
-                this._showInlineError(errorEl, errorMsgEl, err.detail || `Error ${response.status}`);
+                this._failLoad(STORAGE_TABLES, errorEl, errorMsgEl, 'Storage utilization', `catalog-api answered ${response.status}`);
                 return;
             }
 
             const data = await response.json();
+            for (const [id] of STORAGE_TABLES) delete document.getElementById(id)?.dataset.loadFailed;
             this._renderNeo4j(data.neo4j || {});
             this._renderPostgres(data.postgresql || {});
             this._renderValkey(data.valkey || {});
         } catch {
-            this._showInlineError(errorEl, errorMsgEl, 'Failed to load storage data');
+            this._failLoad(STORAGE_TABLES, errorEl, errorMsgEl, 'Storage utilization', LOAD_UNREACHABLE);
         } finally {
             if (loadingEl) loadingEl.style.display = 'none';
         }
@@ -1710,7 +1730,11 @@ class AdminServices extends AdminQueues {
             badge.textContent = valkey.status || '—';
         }
 
-        if (valkey.status !== 'ok') return;
+        if (valkey.status !== 'ok') {
+            const keysBody = document.getElementById('valkey-keys-body');
+            if (keysBody) keysBody.replaceChildren(_emptyRow(2, valkey.status === 'error' ? 'Connection error' : 'No data'));
+            return;
+        }
 
         this._setText('valkey-mem-used', valkey.memory_used || '—');
         this._setText('valkey-mem-peak', valkey.memory_peak || '—');
