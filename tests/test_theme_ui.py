@@ -43,11 +43,27 @@ class TestTheme:
         assert page.evaluate(VISIBLE_MARK) == [f"/brand/icon-{scheme}.svg"]
 
     def test_the_theme_is_applied_before_the_first_paint(self, page: Page) -> None:
-        """The inline script sits in <head>, ahead of every stylesheet and the body, so there is no flash."""
-        html = page.request.get(CONSOLE_URL).text()
-        stylesheet = html.index('href="/tailwind.css"')
-        assert html.index("window.GrooveMapTheme") < stylesheet < html.index("<body")
-        assert "matchMedia('(prefers-color-scheme: light)')" in html[:stylesheet]
+        """A synchronous /theme.js sits ahead of every stylesheet and the body, so the theme lands before first paint."""
+        response = page.request.get(CONSOLE_URL)
+        html = response.text()
+
+        script = next(
+            (tag for tag in re.finditer(r"<script\b([^>]*)>", html) if re.search(r'\bsrc="/theme\.js"', tag.group(1))),
+            None,
+        )
+        assert script is not None, 'the shell has no <script src="/theme.js">'
+        assert not re.search(r"\b(async|defer)\b|type=\"module\"", script.group(1)), f"theme.js must load synchronously: <script{script.group(1)}>"
+        stylesheet = re.search(r'<link\b[^>]*\brel="stylesheet"', html)
+        assert stylesheet is not None, "the shell has no stylesheet"
+        assert script.start() < stylesheet.start() < html.index("<body"), "theme.js must precede the first stylesheet and the body"
+        assert "script-src 'self'" in response.headers["content-security-policy"]
+
+        served = page.request.get(f"{CONSOLE_URL}/theme.js")
+        assert served.status == 200
+        assert "javascript" in served.headers["content-type"]
+        body = served.text()
+        assert "window.GrooveMapTheme = {" in body
+        assert "matchMedia('(prefers-color-scheme: light)')" in body
 
     def test_the_toggle_switches_persists_and_wins_over_the_os(self, page: Page) -> None:
         open_console(page, "dark")
