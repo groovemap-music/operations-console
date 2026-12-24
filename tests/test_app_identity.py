@@ -32,7 +32,17 @@ def test_no_hard_coded_version_in_app_code_or_dockerfile() -> None:
     assert offenders == []
 
 
-def test_dockerfile_requires_the_build_version_instead_of_defaulting_it() -> None:
+# The build args groovemap-music/automation's reusable-release.yml passes (pinned in
+# .github/workflows/release.yml): BUILD_DATE, VCS_REF and VERSION (the tag, e.g. v0.5.1).
+RELEASE_BUILD_ARGS = {"BUILD_DATE", "VCS_REF", "VERSION"}
+
+
+def test_dockerfile_requires_no_build_arg_the_release_workflow_does_not_pass() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text()
-    assert re.search(r"^ARG BUILD_VERSION$", dockerfile, re.MULTILINE)
-    assert '[ -n "${BUILD_VERSION}" ]' in dockerfile
+    declared = re.findall(r"^ARG (\w+)(=.*)?$", dockerfile, re.MULTILINE)
+    assert {name for name, _ in declared if name not in {"PYTHON_IMAGE"}} <= RELEASE_BUILD_ARGS
+    for name, default in declared:
+        if name == "VERSION":
+            assert default, "VERSION must default so local builds work without it"
+    assert "BUILD_VERSION" not in dockerfile
+    assert "BUILD_VERSION" not in (ROOT / "scripts" / "build-image.sh").read_text()
