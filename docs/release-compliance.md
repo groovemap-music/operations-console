@@ -20,9 +20,17 @@ JavaScript vulnerability audits.
 
 ## Automation
 
-The thin CI and release callers pin `groovemap-music/automation`: CI at
-`233a6a1d2c29f8c8fe6a7c36b19dc385936a044c` and release at
-`233a6a1d2c29f8c8fe6a7c36b19dc385936a044c`. CI runs for pushes to `main`, ordinary and
+The thin CI and release callers pin `groovemap-music/automation` to one release, written
+`@<40 lowercase hex> # vX.Y.Z` so Dependabot can move it (currently `v0.1.0`). Repository checks validate
+the pin's shape, not a fixed SHA. `scripts/verify_automation_pin.py` proves the SHA is the commit its tag
+peels to, using `git ls-remote` against that repository's own refs (never by resolving the SHA, which would
+also resolve fork commits); it fails closed on any reference it cannot parse, including backslashes, bare
+carriage returns, and quoted, flow, or anchored `uses:` syntax. `just hygiene --fetch` runs it before
+fetching any automation code, and the caller-owned `Automation pin` job in `ci.yml` runs it for every pin
+in `.github/workflows/`. `just check` stays offline and tests the verifier against recorded `ls-remote`
+output. The `Automation pin` job must be a required check in the repository ruleset (a repository-settings
+change the operator makes). The checkout in that job uses `actions/checkout` at the SHA that automation
+v0.1.0 uses. CI runs for pushes to `main`, ordinary and
 Dependabot-authored pull requests, manual dispatches, and two weekly full/security schedules.
 There is one required job graph for every pull request; no actor-specific skip or reduced
 fallback exists. The hosted E2E lifecycle remains split into `e2e-setup`, `e2e-instrument`,
