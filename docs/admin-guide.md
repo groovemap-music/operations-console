@@ -286,6 +286,19 @@ raised once, by the datastore rule, not twice.
 A pipeline none of whose services answered stays on the Overview, marked **Pipeline down**, and
 raises one critical item; it is not hidden.
 
+Scripts read the same pipelines from three routes, all served from the one snapshot the Overview
+draws, so they always list the same pipelines and agree on which are down. Every configured
+pipeline is listed in each, down or not:
+
+| Route | Each pipeline's entry |
+| --- | --- |
+| `GET /api/metrics` | `pipelines.<name>`: `down`, `services`, `queues`, `queues_available` |
+| `GET /api/services` | `<name>`: `{"down": …, "services": [...]}` |
+| `GET /api/queues` | `<name>`: `{"down": …, "queues_available": …, "queues": [...]}`, with `queues` `null` when the broker scrape failed |
+
+A service of a down pipeline has `status` `unknown`, `last_seen` `null`, and the reason it gave no
+answer in `error`, in all three routes.
+
 **One-shot jobs** are listed under their own heading. `schema-init` and `rabbitmq-dlq-policy-init`
 leave no record the console can read (their only trace is a container exit state, behind the Docker
 socket, which the console never has), so they read **Not monitored**. `embeddings` shows its last

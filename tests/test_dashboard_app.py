@@ -1310,7 +1310,7 @@ class TestFastAPIEndpoints:
 
     @pytest.mark.asyncio
     async def test_get_services(self) -> None:
-        """Test /api/services endpoint."""
+        """/api/services serves the snapshot's services and down flag; it does not poll the services itself."""
         from fastapi import FastAPI
         from fastapi.responses import JSONResponse
 
@@ -1329,6 +1329,9 @@ class TestFastAPIEndpoints:
 
         mock_dashboard_instance = Mock()
         mock_dashboard_instance.get_service_statuses = AsyncMock(return_value=mock_services)
+        mock_dashboard_instance.latest_metrics = SystemMetrics(
+            pipelines={"discogs": PipelineMetrics(services=mock_services, queues=[])}, databases=[], timestamp=datetime.now(UTC)
+        )
 
         with patch("dashboard.dashboard.dashboard", mock_dashboard_instance):
             test_app = FastAPI(default_response_class=JSONResponse)
@@ -1339,8 +1342,9 @@ class TestFastAPIEndpoints:
                 assert response.status_code == 200
                 data = response.json()
                 assert isinstance(data, dict)
-                assert "discogs" in data
-                assert data["discogs"][0]["name"] == "extractor-discogs"
+                assert data["discogs"]["down"] is False
+                assert data["discogs"]["services"][0]["name"] == "extractor-discogs"
+                mock_dashboard_instance.get_service_statuses.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_get_queues(self) -> None:
@@ -1376,8 +1380,8 @@ class TestFastAPIEndpoints:
                 assert response.status_code == 200
                 data = response.json()
                 assert isinstance(data, dict)
-                assert "discogs" in data
-                assert data["discogs"][0]["name"] == "groovemap.artists"
+                assert data["discogs"]["down"] is False
+                assert data["discogs"]["queues"][0]["name"] == "groovemap.artists"
 
     @pytest.mark.asyncio
     async def test_get_databases(self) -> None:

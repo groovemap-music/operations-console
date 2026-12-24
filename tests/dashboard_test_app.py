@@ -37,6 +37,7 @@ _CONFIG = DashboardConfig(
 )
 
 _MUSICBRAINZ_SERVICES = {"extractor-musicbrainz", "brainzgraphinator", "brainztableinator"}
+_DISCOGS_SERVICES = {"extractor-discogs", "graphinator", "tableinator"}
 
 # Readings are built on each call from `console.*`, never bound at import: a test that reloads
 # dashboard.dashboard replaces the model classes the production aggregation validates against.
@@ -54,8 +55,10 @@ _QUEUE_READINGS: dict[str, list[tuple[str, int, int, int, float, float]]] = {
 class MockDashboardApp(DashboardApp):
     """The real dashboard aggregation and broadcast loop over fixed collector readings."""
 
-    def __init__(self, include_musicbrainz: bool = True, parked_marker: bool = False) -> None:
+    def __init__(self, include_musicbrainz: bool = True, parked_marker: bool = False, include_discogs: bool = True) -> None:
         """Initialise without reading datastore configuration from the environment.
+
+        ``include_musicbrainz`` / ``include_discogs`` False: none of that pipeline's services answers, so it is down.
 
         ``parked_marker`` is the end of a load: both Discogs consumers of ``artists`` are cancelled with
         the terminal marker queued. Graphinator lists the type in ``awaiting_extraction_complete``;
@@ -65,6 +68,7 @@ class MockDashboardApp(DashboardApp):
         with patch("dashboard.dashboard.get_config", return_value=_CONFIG):
             super().__init__()
         self.include_musicbrainz = include_musicbrainz
+        self.include_discogs = include_discogs
         self.parked_marker = parked_marker
 
     def age_awaiting_marker(self) -> int:
@@ -103,10 +107,10 @@ class MockDashboardApp(DashboardApp):
         await self.websockets.close_all()
 
     async def get_service_statuses(self, service_configs: list[tuple[str, str]]) -> list[console.ServiceStatus]:
-        """Every Discogs service is healthy; MusicBrainz services only when deployed, else none of them answers."""
+        """Every service of a deployed pipeline is healthy; none of an undeployed pipeline's services answers."""
         statuses = []
         for name, _url in service_configs:
-            deployed = self.include_musicbrainz or name not in _MUSICBRAINZ_SERVICES
+            deployed = (self.include_musicbrainz or name not in _MUSICBRAINZ_SERVICES) and (self.include_discogs or name not in _DISCOGS_SERVICES)
             statuses.append(
                 console.ServiceStatus(
                     name=name,
@@ -156,11 +160,13 @@ class MockDashboardApp(DashboardApp):
         return console.DatabaseInfo(name="Neo4j", status="healthy", connection_count=None, size="1,000 nodes, 5,000 relationships", error=None)
 
 
-def _lifespan(include_musicbrainz: bool, parked_marker: bool = False) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
+def _lifespan(
+    include_musicbrainz: bool, parked_marker: bool = False, include_discogs: bool = True
+) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         previous = console.dashboard
-        console.dashboard = MockDashboardApp(include_musicbrainz=include_musicbrainz, parked_marker=parked_marker)
+        console.dashboard = MockDashboardApp(include_musicbrainz=include_musicbrainz, parked_marker=parked_marker, include_discogs=include_discogs)
         await console.dashboard.startup()
         await console.session_gate.start()
         try:
@@ -173,7 +179,7 @@ def _lifespan(include_musicbrainz: bool, parked_marker: bool = False) -> Callabl
     return lifespan
 
 
-def create_test_app(include_musicbrainz: bool = True, parked_marker: bool = False) -> FastAPI:
+def create_test_app(include_musicbrainz: bool = True, parked_marker: bool = False, include_discogs: bool = True) -> FastAPI:
     """Create the console app with the production routes and a fixed metrics source."""
     app = console.ConsoleApp(
         docs_url=None,
@@ -182,7 +188,7 @@ def create_test_app(include_musicbrainz: bool = True, parked_marker: bool = Fals
         title="GrooveMap Dashboard",
         version="0.1.0",
         default_response_class=JSONResponse,
-        lifespan=_lifespan(include_musicbrainz, parked_marker),
+        lifespan=_lifespan(include_musicbrainz, parked_marker, include_discogs),
     )
     app.add_exception_handler(SessionRejected, session_rejected_handler)
 
@@ -206,6 +212,11 @@ def create_test_app_with_musicbrainz() -> FastAPI:
 def create_test_app_without_musicbrainz() -> FastAPI:
     """Create the console test app with no MusicBrainz service answering: its pipeline is down."""
     return create_test_app(include_musicbrainz=False)
+
+
+def create_test_app_with_both_pipelines_down() -> FastAPI:
+    """Create the console test app with no service of either pipeline answering: both pipelines are down."""
+    return create_test_app(include_musicbrainz=False, include_discogs=False)
 
 
 def create_test_app_with_parked_marker() -> FastAPI:

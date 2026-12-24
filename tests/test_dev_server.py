@@ -117,7 +117,7 @@ def test_the_printed_sign_in_opens_the_console_and_its_fixture_readings(launcher
         assert session.status_code == 200
         assert session.json()["email"] == ADMIN_EMAIL
         queues = client.get("/api/queues").json()
-        assert any(entry["name"].endswith("-graphinator-artists") and entry["messages"] == 10 for entry in queues["discogs"])
+        assert any(entry["name"].endswith("-graphinator-artists") and entry["messages"] == 10 for entry in queues["discogs"]["queues"])
         databases = {entry["name"]: entry["status"] for entry in client.get("/api/databases").json()}
         assert databases == {"PostgreSQL": "healthy", "Neo4j": "healthy"}
 

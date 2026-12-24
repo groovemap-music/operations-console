@@ -191,6 +191,25 @@ class TestASilentDatastore:
         assert (recovered.status, recovered.size, recovered.no_answer_seconds) == ("healthy", "50 MB", None)
 
 
+class TestASilentPipeline:
+    @pytest.mark.asyncio
+    async def test_a_pipeline_that_has_never_answered_is_down_not_absent(self) -> None:
+        """A pipeline reading still unanswered at its deadline is in the snapshot, down, with each service's reason."""
+        app = _app()
+        app._collect_pipeline = AsyncMock(side_effect=_hang)  # type: ignore[method-assign]
+
+        metrics = await _collect(app)
+        await _shutdown(app)
+
+        assert set(metrics.pipelines) == set(console.PIPELINE_CONFIGS)
+        for name, pipeline in metrics.pipelines.items():
+            assert pipeline.down is True
+            assert pipeline.queues_available is False
+            assert [s.name for s in pipeline.services] == [service for service, _url in console.PIPELINE_CONFIGS[name]["services"]]
+            assert {(s.status, s.last_seen) for s in pipeline.services} == {("unknown", None)}
+            assert all(s.error is not None and s.error.startswith("no answer for ") for s in pipeline.services)
+
+
 class TestTheLiveLoop:
     @pytest.mark.asyncio
     async def test_publishes_every_tick_and_shows_a_failing_service_while_a_datastore_hangs(self) -> None:

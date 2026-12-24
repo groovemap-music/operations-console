@@ -37,25 +37,28 @@ class TestDashboardAPIIntegration:
         assert "queues" in discogs
 
     def test_services_endpoint(self, client: TestClient) -> None:
-        """Test services endpoint returns service dict grouped by pipeline."""
+        """Test services endpoint returns every pipeline's services and down flag."""
         response = client.get("/api/services")
         assert response.status_code == 200
         data = response.json()
         assert isinstance(data, dict)
-        assert "discogs" in data
-        assert len(data["discogs"]) == 3
-        service_names = {s["name"] for s in data["discogs"]}
+        assert set(data) == {"discogs", "musicbrainz"}
+        assert data["discogs"]["down"] is False
+        assert len(data["discogs"]["services"]) == 3
+        service_names = {s["name"] for s in data["discogs"]["services"]}
         assert service_names == {"extractor-discogs", "graphinator", "tableinator"}
 
     def test_queues_endpoint(self, client: TestClient) -> None:
-        """Test queues endpoint returns queue dict grouped by pipeline."""
+        """Test queues endpoint returns every pipeline's queues and down flag."""
         response = client.get("/api/queues")
         assert response.status_code == 200
         data = response.json()
         assert isinstance(data, dict)
-        assert "discogs" in data
-        assert len(data["discogs"]) >= 2
-        for queue in data["discogs"]:
+        assert set(data) == {"discogs", "musicbrainz"}
+        assert data["discogs"]["down"] is False
+        assert data["discogs"]["queues_available"] is True
+        assert len(data["discogs"]["queues"]) >= 2
+        for queue in data["discogs"]["queues"]:
             assert "name" in queue
             assert "messages" in queue
             assert "consumers" in queue
@@ -118,6 +121,49 @@ class TestDashboardPipelineDown:
         assert {s["status"] for s in musicbrainz["services"]} == {"unknown"}
         assert data["pipelines"]["discogs"]["down"] is False
 
+    def test_services_and_queues_list_the_down_pipeline_as_metrics_does(self, client_without_musicbrainz: TestClient) -> None:
+        """One pipeline up, one down: both routes list both, each with the down flag /api/metrics reports."""
+        _assert_routes_match_metrics(client_without_musicbrainz, {"discogs": False, "musicbrainz": True})
+
+    def test_all_pipelines_up_keeps_every_route_s_fields(self, fake_catalog: FakeCatalogApi) -> None:
+        """All pipelines up: nothing is down, and each pipeline keeps its services and queues."""
+        with TestClient(create_test_app(), headers={"Authorization": f"Bearer {fake_catalog.mint()}"}) as client:
+            _assert_routes_match_metrics(client, {"discogs": False, "musicbrainz": False})
+            queues = client.get("/api/queues").json()
+            assert [q["name"] for q in queues["discogs"]["queues"]] == [
+                "groovemap-discogs-graphinator-artists",
+                "groovemap-discogs-tableinator-artists",
+            ]
+
+
+class TestBothPipelinesDown:
+    """Regression (gm-operations-console-nkzj): with both pipelines down, /api/services answered 200 {}."""
+
+    def test_both_pipelines_are_listed_down_in_every_route(self, fake_catalog: FakeCatalogApi) -> None:
+        from tests.dashboard_test_app import create_test_app_with_both_pipelines_down
+
+        with TestClient(create_test_app_with_both_pipelines_down(), headers={"Authorization": f"Bearer {fake_catalog.mint()}"}) as client:
+            _assert_routes_match_metrics(client, {"discogs": True, "musicbrainz": True})
+            services = client.get("/api/services").json()
+            for pipeline in services.values():
+                assert {s["status"] for s in pipeline["services"]} == {"unknown"}
+                assert {s["last_seen"] for s in pipeline["services"]} == {None}
+                assert all(s["error"] for s in pipeline["services"]), "each service carries the reason it is not answering"
+
+
+def _assert_routes_match_metrics(client: TestClient, down: dict[str, bool]) -> None:
+    """Every configured pipeline is in all three routes, with the same down flag and the same readings."""
+    metrics = client.get("/api/metrics").json()["pipelines"]
+    services = client.get("/api/services").json()
+    queues = client.get("/api/queues").json()
+    assert {name: pipeline["down"] for name, pipeline in metrics.items()} == down
+    assert {name: pipeline["down"] for name, pipeline in services.items()} == down
+    assert {name: pipeline["down"] for name, pipeline in queues.items()} == down
+    for name, pipeline in metrics.items():
+        assert services[name]["services"] == pipeline["services"]
+        assert queues[name]["queues_available"] == pipeline["queues_available"]
+        assert queues[name]["queues"] == (pipeline["queues"] if pipeline["queues_available"] else None)
+
 
 class TestDashboardPipelineDetection:
     """Test pipeline auto-detection with MusicBrainz enabled."""
@@ -149,7 +195,8 @@ class TestDashboardPipelineDetection:
         data = response.json()
         assert "discogs" in data
         assert "musicbrainz" in data
-        mb_names = {s["name"] for s in data["musicbrainz"]}
+        assert data["musicbrainz"]["down"] is False
+        mb_names = {s["name"] for s in data["musicbrainz"]["services"]}
         assert mb_names == {"extractor-musicbrainz", "brainzgraphinator", "brainztableinator"}
 
     def test_musicbrainz_queues_endpoint(self, client_with_musicbrainz: TestClient) -> None:
@@ -159,5 +206,5 @@ class TestDashboardPipelineDetection:
         data = response.json()
         assert "discogs" in data
         assert "musicbrainz" in data
-        assert len(data["musicbrainz"]) >= 1
-        assert data["musicbrainz"][0]["name"] == "groovemap-musicbrainz-brainzgraphinator-artists"
+        assert len(data["musicbrainz"]["queues"]) >= 1
+        assert data["musicbrainz"]["queues"][0]["name"] == "groovemap-musicbrainz-brainzgraphinator-artists"
