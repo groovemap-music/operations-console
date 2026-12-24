@@ -1588,6 +1588,7 @@ class TestWebSocketGeneralException:
         mock_ws = AsyncMock()
         mock_ws.scope = {WS_TICKET_SCOPE_KEY: _ws_ticket(fake_catalog)}
         mock_ws.accept = AsyncMock()
+        mock_ws.headers = {"origin": "http://testserver", "host": "testserver"}
         mock_ws.send_text = AsyncMock()
         # Make receive raise a generic exception (not WebSocketDisconnect)
         mock_ws.receive = AsyncMock(side_effect=RuntimeError("network error"))
