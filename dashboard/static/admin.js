@@ -1087,10 +1087,10 @@ class AdminExtractions extends AdminInteractions {
                 await this.loadExtractions();
             } else {
                 const err = await response.json().catch(() => ({}));
-                this.showToast(err.detail || `Failed to trigger ${source} extraction`, 'error');
+                this.showFailureToast(`Trigger of ${source} extraction`, err.detail, response.status);
             }
         } catch {
-            this.showToast('Connection error', 'error');
+            this.showFailureToast(`Trigger of ${source} extraction`, 'could not reach the console server');
         } finally {
             delete triggerBtn.dataset.busy;
             triggerBtn.disabled = this.readOnly;
@@ -1266,10 +1266,10 @@ class AdminQueues extends AdminExtractions {
                 this.showToast(`Purged ${count} message(s) from ${queue}`, 'success');
             } else {
                 const err = await response.json().catch(() => ({}));
-                this.showToast(err.detail || `Failed to purge ${queue}`, 'error');
+                this.showFailureToast(`Purge of ${queue}`, err.detail, response.status);
             }
         } catch {
-            this.showToast('Connection error', 'error');
+            this.showFailureToast(`Purge of ${queue}`, 'could not reach the console server');
         }
         this.refreshQueueCounts();
     }
@@ -1302,7 +1302,7 @@ class AdminQueues extends AdminExtractions {
             } else if (response.status === 404) {
                 this.showToast(`${queue} is not a known dead letter queue`, 'error');
             } else {
-                this.showToast(body.detail || `Failed to replay ${queue}`, 'error');
+                this.showFailureToast(`Replay of ${queue}`, body.detail, response.status);
             }
         } catch {
             this.showToast('Connection error', 'error');
@@ -1632,7 +1632,33 @@ class AdminServices extends AdminQueues {
 
 class AdminFeedback extends AdminServices {
 
-    showToast(message, type = 'success') {
+    /**
+     * Name what an upstream error means in plain words, keeping the raw text for an operator.
+     * Returns { cause, raw }: `cause` is a short phrase (or '' when the text is already readable
+     * and no plain name applies); `raw` is the upstream text, or '' when there is none.
+     */
+    explainFailure(detail, status) {
+        const raw = typeof detail === 'string' ? detail.trim() : '';
+        const text = raw.toLowerCase();
+        if (/nodename nor servname|name or service not known|temporary failure in name resolution|no address associated|getaddrinfo|host name not found/.test(text)) {
+            return { cause: 'host name not found', raw };
+        }
+        if (/refused/.test(text)) return { cause: 'connection refused', raw };
+        if (/timed out|timeout|no answer within/.test(text) || status === 504 || status === 408) {
+            return { cause: 'timed out', raw };
+        }
+        if (status === 404 && (!raw || text === 'not found')) return { cause: 'not found', raw };
+        if (raw) return { cause: raw, raw };
+        return { cause: status ? `server answered ${status}` : '', raw };
+    }
+
+    // "<what> failed" first, then the plain cause in smaller text; the raw upstream text is the tooltip.
+    showFailureToast(what, detail, status) {
+        const { cause, raw } = this.explainFailure(detail, status);
+        this.showToast(`${what} failed`, 'error', cause, raw && raw !== cause ? raw : '');
+    }
+
+    showToast(message, type = 'success', detail = '', rawDetail = '') {
         const toast = document.getElementById('toast');
         if (!toast) return;
 
@@ -1649,6 +1675,15 @@ class AdminFeedback extends AdminServices {
         }
 
         toast.textContent = message;
+        toast.title = rawDetail || '';
+        if (detail) {
+            const small = document.createElement('div');
+            small.className = 'toast-detail';
+            small.style.fontSize = '0.75rem';
+            small.style.fontWeight = '400';
+            small.textContent = detail;
+            toast.appendChild(small);
+        }
         toast.style.display = 'block';
 
         if (type === 'success') {

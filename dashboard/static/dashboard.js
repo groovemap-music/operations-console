@@ -1533,7 +1533,7 @@ class Dashboard {
                 return this._el('li', { id: `platform-${service.name}`, cls: 'ph-row', attrs: { 'data-state': service.state || service.status, 'data-status': service.status, 'data-mode': service.mode || 'local', 'data-service': service.name } },
                     this._el('span', { cls: 'ph-name', text: service.name }),
                     this._el('span', { cls: `ph-badge ${tone}`, text: label }),
-                    this._el('span', { cls: 'ph-detail', text: detail }));
+                    this._el('span', { cls: 'ph-detail', text: detail, attrs: service.error_detail ? { title: service.error_detail } : {} }));
             });
             list.replaceChildren(...rows);
         }
