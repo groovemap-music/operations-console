@@ -2322,6 +2322,7 @@ class Dashboard {
             : db.no_answer_seconds != null ? `No answer ${QueueHealth.formatDuration(db.no_answer_seconds)}` : 'Unavailable';
         badge.className = `text-[10px] font-bold uppercase ${healthy ? 'st-ok' : 'st-err'}`;
         if (db.no_answer_seconds != null && db.answered_at) badge.title = `Figures from ${new Date(db.answered_at).toLocaleTimeString()}`;
+        else if (!healthy && db.error) badge.title = db.error;
         else badge.removeAttribute('title');
     }
 
@@ -2349,7 +2350,8 @@ class Dashboard {
                             relsEl.textContent  = '—';
                         }
                     } else {
-                        nodesEl.textContent = db.error ? 'Error' : '—';
+                        // Not measured: the badge says why, so the figure is "—", never a word in a number's place.
+                        nodesEl.textContent = '—';
                         relsEl.textContent  = '—';
                     }
                 }

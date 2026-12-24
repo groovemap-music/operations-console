@@ -975,6 +975,7 @@ class AdminExtractions extends AdminInteractions {
             if (extractions.length === 0) {
                 historyBody.replaceChildren();
                 emptyMsg.style.display = 'block';
+                this._setExtractionStatus('No runs');
                 return;
             }
 
@@ -1027,17 +1028,19 @@ class AdminExtractions extends AdminInteractions {
 
             historyBody.replaceChildren(...rows);
 
-            const latest = extractions[0];
-            if (latest) {
-                const statusEl = document.getElementById('extraction-status');
-                if (statusEl) {
-                    statusEl.className = `text-[10px] px-2 py-0.5 rounded uppercase font-bold ${this._statusBadgeClass(latest.status)}`;
-                    statusEl.textContent = latest.status;
-                }
-            }
+            this._setExtractionStatus(extractions[0].status || 'unknown');
         } catch {
             // Silently fail — will retry on next auto-refresh
         }
+    }
+
+    // The Extraction Control badge reads "Unknown" (the markup's) until the run history answers;
+    // a failed read leaves it as it was rather than claiming the extractor is idle.
+    _setExtractionStatus(status) {
+        const statusEl = document.getElementById('extraction-status');
+        if (!statusEl) return;
+        statusEl.className = `text-[10px] px-2 py-0.5 rounded uppercase font-bold ${this._statusBadgeClass(status)}`;
+        statusEl.textContent = status;
     }
 
     // catalog-api's duration_seconds as "3h12m" (null while the run has not finished).
