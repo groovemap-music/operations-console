@@ -271,7 +271,14 @@ const Attention = (() => {
         return { key: 'operational', label: 'Operational' };
     }
 
-    return { ALERT_POLL_MS, SERVICE_OK, DATASTORE_OK, derive, overall };
+    // How many items (viewport boxes) end below a scrolled list's visible bottom: the ones a capped
+    // list cuts off. A box with no height is not laid out (a hidden list, or no layout at all).
+    function countPast(list, boxes) {
+        if (!(list.height > 0)) return 0;
+        return boxes.filter(box => box.height > 0 && box.bottom > list.bottom + 1).length;
+    }
+
+    return { ALERT_POLL_MS, SERVICE_OK, DATASTORE_OK, derive, overall, countPast };
 })();
 
 // ─── Deep links: from the console into Grafana and traces ─────────────────────
@@ -572,6 +579,14 @@ const MATRIX_STACKED_MIN_CONSUMERS = 3;
 const MATRIX_TINY_MAX_WIDTH = 359;
 const MATRIX_TINY_STACKED_MIN_CONSUMERS = 2;
 
+// The attention bar starts as its one-line summary on a phone held either way up: no wider than the
+// console's 640 px phone breakpoint (Tailwind's `sm`, which the phone rules in index.html use), or
+// no taller than the matrix's 479 px phone breakpoint, as a phone on its side is. Seventeen items
+// open would fill that first screen on every tab. Anything bigger opens the bar, as it always has.
+const ATTENTION_COMPACT_QUERY = `(max-width: 640px), (max-height: ${MATRIX_STACKED_MAX_WIDTH}px)`;
+// The operator's own Show/Hide choice ('collapsed' | 'expanded'), kept for the browser session.
+const ATTENTION_CHOICE_KEY = 'console_attention_choice';
+
 // A 390 px grid of more than two consumer columns breaks names mid-word, and so does a 320 px
 // grid of two, so on a narrow viewport each entity becomes a two-column block of cells that
 // carry their consumer's name.
@@ -629,13 +644,16 @@ class Dashboard {
         this.topologyReturnFocus = null;
 
         // The attention bar: the latest reading, the Grafana alerts the console last served (null
-        // until asked), and which items the operator has already seen, so a new one re-opens a
-        // list they collapsed.
+        // until asked), which items the operator has already seen (on a desktop a new one re-opens a
+        // list they collapsed; on a phone it is only announced), their own Show/Hide choice this
+        // session (null: the viewport's default), and whether "N more" lifted the list's cap.
         this.lastReading = null;
         this.alerts = null;
         this.alertTimer = null;
         this.attentionSeen = new Set();
-        this.attentionCollapsed = false;
+        this.attentionItems = [];
+        this.attentionChoice = this._loadAttentionChoice();
+        this.attentionShowAll = false;
 
         // Deep links: the Grafana and traces base URLs the console serves (null until asked, and
         // null for a base that is unset), and the specs behind every link container on the page.
@@ -657,6 +675,8 @@ class Dashboard {
         this.narrowViewport?.addEventListener?.('change', () => this._applyMatrixLayout());
         this.tinyViewport = window.matchMedia?.(`(max-width: ${MATRIX_TINY_MAX_WIDTH}px)`);
         this.tinyViewport?.addEventListener?.('change', () => this._applyMatrixLayout());
+        this.compactViewport = window.matchMedia?.(ATTENTION_COMPACT_QUERY);
+        this.compactViewport?.addEventListener?.('change', () => this._renderAttention(this.attentionItems));
 
         // The topology drill-down exists only on a wide viewport; narrowing the window closes it.
         this.wideViewport = window.matchMedia?.(`(min-width: ${TopologyFlow.MIN_WIDTH}px)`);
@@ -674,10 +694,11 @@ class Dashboard {
         document.addEventListener('click', (event) => {
             if (event.target.closest?.('.range-btn')) setTimeout(() => this._refreshLinks(), 0);
         });
-        document.getElementById('attention-toggle')?.addEventListener('click', () => {
-            this.attentionCollapsed = !this.attentionCollapsed;
-            this.updateAttention();
-        });
+        document.getElementById('attention-toggle')?.addEventListener('click', () => this.toggleAttention());
+        document.getElementById('attention-more')?.addEventListener('click', () => this.toggleAttentionAll());
+        // "N more" counts what is past the list's cap, so it follows the list's scroll and the window's size.
+        document.getElementById('attention-list')?.addEventListener('scroll', () => this._updateAttentionMore(), { passive: true });
+        window.addEventListener('resize', () => this._updateAttentionMore());
         document.querySelectorAll('[data-overview-view]').forEach(button => {
             button.addEventListener('click', () => this.showOverviewView(button.dataset.overviewView));
         });
@@ -733,8 +754,11 @@ class Dashboard {
         this.announceReading();
         this.alerts = null;
         this.attentionSeen = new Set();
-        this.attentionCollapsed = false;
+        this._setAttentionChoice(null);
+        this.attentionShowAll = false;
         this.updateAttention();
+        const announce = document.getElementById('attention-announce');
+        if (announce) announce.textContent = '';
         document.getElementById('pipelines')?.replaceChildren();
         this.reconnectDelay = RECONNECT_BASE_MS;
         if (this.reconnectTimer) {
@@ -977,10 +1001,78 @@ class Dashboard {
         else status = Attention.overall({ reported, items, services });
         this.updateOverallStatus(status);
 
-        if (items.some(item => !this.attentionSeen.has(item.id))) this.attentionCollapsed = false;
+        const fresh = items.filter(item => !this.attentionSeen.has(item.id));
+        // A desktop re-opens a list the operator hid when something new needs them. A phone keeps
+        // their choice, or its collapsed default, and says so instead: re-opening would push every
+        // tab a screen down each time an item appears.
+        if (fresh.length && !this._attentionCompact() && this.attentionChoice === 'collapsed') this._setAttentionChoice(null);
         this.attentionSeen = new Set(items.map(item => item.id));
         this.attentionItems = items;
         this._renderAttention(items);
+        if (fresh.length) this._announceAttention(fresh, items);
+    }
+
+    // A phone-sized viewport, where the bar starts as its summary.
+    _attentionCompact() {
+        return this.compactViewport ? this.compactViewport.matches : false;
+    }
+
+    // The operator's choice this session, otherwise the viewport's default: collapsed on a phone.
+    _isAttentionCollapsed() {
+        return this.attentionChoice ? this.attentionChoice === 'collapsed' : this._attentionCompact();
+    }
+
+    toggleAttention() {
+        this._setAttentionChoice(this._isAttentionCollapsed() ? 'expanded' : 'collapsed');
+        if (this._isAttentionCollapsed()) this.attentionShowAll = false;
+        this.updateAttention();
+    }
+
+    // "N more" lifts the list's height cap so every item shows; "Show fewer" puts it back.
+    toggleAttentionAll() {
+        this.attentionShowAll = !this.attentionShowAll;
+        this._renderAttention(this.attentionItems);
+    }
+
+    _loadAttentionChoice() {
+        try {
+            const choice = window.sessionStorage?.getItem(ATTENTION_CHOICE_KEY);
+            return choice === 'collapsed' || choice === 'expanded' ? choice : null;
+        } catch {
+            return null;  // Storage refused (private mode): the choice lasts as long as the page.
+        }
+    }
+
+    _setAttentionChoice(choice) {
+        this.attentionChoice = choice;
+        try {
+            if (choice) window.sessionStorage?.setItem(ATTENTION_CHOICE_KEY, choice);
+            else window.sessionStorage?.removeItem(ATTENTION_CHOICE_KEY);
+        } catch {
+            // As above: kept in memory only.
+        }
+    }
+
+    // "17 items need attention · 3 critical" and " · 14 warning".
+    _attentionSummaryParts(items) {
+        if (!items.length) return ['Nothing needs attention', ''];
+        const crit = items.filter(item => item.severity === 'crit').length;
+        return [`${items.length} ${items.length === 1 ? 'item needs' : 'items need'} attention · ${crit} critical`, ` · ${items.length - crit} warning`];
+    }
+
+    _attentionSummary(items) {
+        return this._attentionSummaryParts(items).join('');
+    }
+
+    // Polite, and outside the bar so it is heard while the list is collapsed: what is new, then the count.
+    _announceAttention(fresh, items) {
+        const el = document.getElementById('attention-announce');
+        if (!el) return;
+        const summary = this._attentionSummary(items);
+        let lead = '';
+        if (fresh.length === 1 && items.length > 1) lead = `New ${fresh[0].severity === 'crit' ? 'critical' : 'warning'}: ${fresh[0].text}. `;
+        else if (fresh.length < items.length) lead = `${fresh.length} new items. `;
+        el.textContent = `${lead}${summary}`;
     }
 
     _renderAttention(items) {
@@ -989,20 +1081,20 @@ class Dashboard {
         const note = this.alerts?.configured && !this.alerts.available ? (this.alerts.note || 'Grafana alerts unavailable') : '';
         bar.hidden = items.length === 0 && !note;
         bar.dataset.count = String(items.length);
-        const crit = items.filter(item => item.severity === 'crit').length;
-        const warn = items.length - crit;
+        const collapsed = this._isAttentionCollapsed();
+        if (collapsed || items.length === 0) this.attentionShowAll = false;
 
+        // Set only when it changes, and split so a phone can drop the warning count to keep one line.
         const summary = document.getElementById('attention-summary');
-        if (summary) {
-            summary.textContent = items.length
-                ? `${items.length} ${items.length === 1 ? 'item needs' : 'items need'} attention · ${crit} critical · ${warn} warning`
-                : 'Nothing needs attention';
+        if (summary && summary.textContent !== this._attentionSummary(items)) {
+            const [lead, warn] = this._attentionSummaryParts(items);
+            summary.replaceChildren(lead, ...(warn ? [this._el('span', { cls: 'attention-summary-warn', text: warn })] : []));
         }
         const toggle = document.getElementById('attention-toggle');
         if (toggle) {
             toggle.hidden = items.length === 0;
-            toggle.setAttribute('aria-expanded', String(!this.attentionCollapsed));
-            toggle.textContent = this.attentionCollapsed ? 'Show' : 'Hide';
+            toggle.setAttribute('aria-expanded', String(!collapsed));
+            toggle.textContent = collapsed ? 'Show' : 'Hide';
         }
         const noteEl = document.getElementById('attention-note');
         if (noteEl) {
@@ -1011,8 +1103,34 @@ class Dashboard {
         }
         const list = document.getElementById('attention-list');
         if (!list) return;
-        list.hidden = this.attentionCollapsed || items.length === 0;
+        list.hidden = collapsed || items.length === 0;
+        list.toggleAttribute('data-show-all', this.attentionShowAll);
         list.replaceChildren(...items.map(item => this._renderAttentionItem(item)));
+        this._updateAttentionMore();
+    }
+
+    // Under a capped list, how many items are past its visible bottom ("9 more"); under a lifted
+    // cap, the way back ("Show fewer"). Nothing when every item shows.
+    _updateAttentionMore() {
+        const more = document.getElementById('attention-more');
+        const list = document.getElementById('attention-list');
+        if (!more || !list) return;
+        if (list.hidden) {
+            more.hidden = true;
+            return;
+        }
+        if (this.attentionShowAll) {
+            more.hidden = false;
+            more.textContent = 'Show fewer';
+            more.removeAttribute('aria-label');
+            more.setAttribute('aria-expanded', 'true');
+            return;
+        }
+        const below = Attention.countPast(list.getBoundingClientRect(), [...list.children].map(li => li.getBoundingClientRect()));
+        more.hidden = below === 0;
+        more.textContent = `${below} more`;
+        more.setAttribute('aria-label', `${below} more: show all ${list.children.length} items`);
+        more.setAttribute('aria-expanded', 'false');
     }
 
     _renderAttentionItem(item) {

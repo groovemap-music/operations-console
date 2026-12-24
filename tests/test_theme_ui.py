@@ -84,7 +84,7 @@ class TestTheme:
     @pytest.mark.parametrize(("scheme", "card"), [("dark", "rgb(18, 17, 14)"), ("light", "rgb(251, 249, 245)")])
     def test_the_card_surface_comes_from_the_warm_scale(self, page: Page, scheme: str, card: str) -> None:
         open_console(page, scheme)
-        expect(page.locator("nav.dashboard-card").first).to_have_css("background-color", card)
+        expect(page.locator("#tab-strip.dashboard-card")).to_have_css("background-color", card)
 
     @pytest.mark.parametrize("scheme", ["dark", "light"])
     def test_the_wordmark_is_jura_300_with_the_brand_tagline(self, page: Page, scheme: str) -> None:

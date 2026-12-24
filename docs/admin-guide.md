@@ -13,6 +13,11 @@ replaying and purging dead-letter queues, and reviewing history and audit record
 
 ## The tabs
 
+When the tabs are wider than the window, the tab bar scrolls sideways. An arrow over a fade marks
+each edge that has more tabs past it; click it to scroll that way. With the keyboard, Tab moves
+focus to the selected tab, the left and right arrow keys move to the next tab and open it, and Home
+and End go to the first and the last tab.
+
 | Tab | Use it to |
 | --- | --- |
 | Overview | Watch queues, consumers, platform services, and run progress live. |
@@ -310,9 +315,16 @@ shows the last load that finished, not a run that failed or is still going.
 
 Under the header, on every tab, the attention bar lists everything that needs an operator and is
 hidden while nothing does. It shows a count and every critical (◆) and warning (▲) item, critical
-first, and **Hide** collapses the list until a new item appears. Each item opens what it is about:
-a queue item opens that matrix cell's detail drawer, a service item scrolls to its node, a
-datastore item opens the Storage tab, and a Grafana alert opens in Grafana.
+first. The list has a height cap so the tabs stay in reach; when items are past it, **N more**
+under the list says how many and shows them all (**Show fewer** puts the cap back). Each item opens
+what it is about: a queue item opens that matrix cell's detail drawer, a service item scrolls to its
+node, a datastore item opens the Storage tab, and a Grafana alert opens in Grafana.
+
+On a desktop the list is open, and **Hide** collapses it until a new item appears. On a phone (640 px
+wide or less, or 479 px tall or less when the phone is held sideways) the bar starts as a one-line
+summary, such as "17 items need attention · 3 critical", and **Show** opens the list. A new item
+updates the count and is announced to screen readers, but it does not open the list. The bar stays
+the way you left it, open or collapsed, until you close the browser tab or sign out.
 
 | Item | Severity |
 |---|---|
