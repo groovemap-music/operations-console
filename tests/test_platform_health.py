@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import socket
 import time
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -251,7 +252,8 @@ class TestEndpointRedaction:
         with caplog.at_level(logging.DEBUG):
             reading = await _check(_probe("postgres-exporter"), down)
         assert reading.state == "failed"
-        assert reading.error == "cannot connect to http://pg.lan:9187/ (refused)"
+        assert reading.error == "connection refused"
+        assert reading.error_detail == "cannot connect to http://pg.lan:9187/ (refused)"
         assert "s3cret" not in reading.model_dump_json()
         assert "s3cret" not in caplog.text
         assert "abc123" not in caplog.text
@@ -426,6 +428,37 @@ class TestChecks:
 
         reading = await _check(_probe("explore"), refuse)
         assert (reading.status, reading.error, reading.last_seen) == ("unreachable", "connection refused", None)
+
+    @pytest.mark.asyncio
+    async def test_a_resolver_failure_reads_as_host_name_not_found_with_the_raw_text_kept(self) -> None:
+        def unresolvable(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("[Errno 8] nodename nor servname provided, or not known", request=request)
+
+        reading = await _check(_probe("explore"), unresolvable)
+        assert (reading.status, reading.error) == ("unreachable", "host name not found")
+        assert reading.error_detail == "[Errno 8] nodename nor servname provided, or not known"
+
+    @pytest.mark.asyncio
+    async def test_the_resolver_error_type_is_recognised_through_the_wrapper(self) -> None:
+        def unresolvable(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("lookup failed", request=request) from socket.gaierror(8, "no such host")
+
+        assert (await _check(_probe("explore"), unresolvable)).error == "host name not found"
+
+    @pytest.mark.asyncio
+    async def test_a_refused_connection_and_a_timeout_are_named_in_plain_words(self) -> None:
+        def refused(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("[Errno 61] Connection refused", request=request) from ConnectionRefusedError(61, "Connection refused")
+
+        def slow(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectTimeout("handshake", request=request)
+
+        refused_reading = await _check(_probe("explore"), refused)
+        assert (refused_reading.error, refused_reading.error_detail) == ("connection refused", "[Errno 61] Connection refused")
+        assert (await _check(_probe("explore"), slow)).error == "timed out"
+
+    def test_text_that_names_no_known_cause_is_left_alone(self) -> None:
+        assert ph.plain_cause(RuntimeError("boom")) is None
 
     @pytest.mark.asyncio
     async def test_the_valkey_exporter_is_healthy_only_while_it_sees_valkey(self) -> None:
