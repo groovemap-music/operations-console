@@ -138,7 +138,7 @@ class TestSignedInShell:
             expect(tabs.nth(index)).to_contain_text(label)
         expect(page.locator("#tab-overview")).to_be_visible()
         expect(page.locator("#service-extractor-discogs")).to_be_visible(timeout=10000)
-        expect(page.locator(".status-text")).to_have_text("Connected", timeout=15000)
+        expect(page.locator(".status-text")).to_have_text("Live feed", timeout=15000)
 
         page.click("#tab-btn-extractions")
         expect(page.locator("#tab-extractions")).to_be_visible()
@@ -174,7 +174,7 @@ class TestSessionEndings:
         expect(page.locator("#console-view")).to_be_hidden()
         expect(page.locator("#login-reason")).to_have_text("You signed out.")
         assert session_cookie(page) is None, "signing out clears the session cookie"
-        expect(page.locator(".status-text")).to_have_text("Disconnected")
+        expect(page.locator(".status-indicator")).to_have_class(re.compile(r"disconnected"))
 
         page.reload(wait_until="domcontentloaded")
         expect(page.locator("#login-view")).to_be_visible(timeout=10000)
@@ -264,7 +264,7 @@ class TestSessionEndings:
 class TestBearerStaysOutOfScript:
     def test_no_script_readable_storage_holds_the_bearer(self, page: Page) -> None:
         sign_in(page)
-        expect(page.locator(".status-text")).to_have_text("Connected", timeout=15000)
+        expect(page.locator(".status-text")).to_have_text("Live feed", timeout=15000)
 
         cookie = session_cookie(page)
         assert cookie is not None and cookie["value"], "the session lives in the cookie"

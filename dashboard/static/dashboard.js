@@ -597,6 +597,10 @@ class Dashboard {
         this.watchingSince = null;
         this.stale = false;
         this.ageTimer = null;
+        // The Live feed badge: the socket's state and when its last message arrived (any type).
+        this.feedState = 'connecting';
+        this.feedConnectedAt = null;
+        this.lastMessageAt = null;
         // The System Event Log, newest first: events the server detected and streamed (`server`),
         // recent operator actions from the audit log (`audit`), and dead-letter queue health changes
         // the matrix derives in this browser (`local`). Connect and disconnect are the connection indicator's
@@ -812,6 +816,8 @@ class Dashboard {
             // Only a socket that delivers data resets the backoff: a refused socket opens too,
             // and is closed straight after.
             this.reconnectDelay = RECONNECT_BASE_MS;
+            this.lastMessageAt = Date.now();
+            this.renderFeedStatus();
             try {
                 this.handleMessage(JSON.parse(event.data));
             } catch {
@@ -858,25 +864,59 @@ class Dashboard {
 
     // ─── Status indicators ────────────────────────────────────────────────────
 
+    // The Live feed badge describes the browser's socket and nothing else: platform health is on
+    // the cards. It shows when the last message arrived, and turns amber and says "stale" when none
+    // has within READING_STALE_SECONDS (the server publishes a reading every two seconds).
     updateConnectionStatus(status) {
+        if (status === 'connected') {
+            this.feedConnectedAt = Date.now();
+            this.lastMessageAt = null;
+            this.feedState = 'connected';
+        } else {
+            this.feedState = 'disconnected';
+        }
+        this.renderFeedStatus();
+    }
+
+    // 'fresh', 'stale' or 'never' (connected, nothing received yet and not yet overdue), or
+    // 'disconnected'. A connected feed with no message is judged from when it connected.
+    feedHealth(now = Date.now()) {
+        if (this.feedState !== 'connected') return 'disconnected';
+        const since = this.lastMessageAt ?? this.feedConnectedAt;
+        const overdue = since != null && (now - since) / 1000 >= READING_STALE_SECONDS;
+        if (overdue) return 'stale';
+        return this.lastMessageAt == null ? 'never' : 'fresh';
+    }
+
+    renderFeedStatus(now = Date.now()) {
         const indicator = document.querySelector('.status-indicator');
         const text = document.querySelector('.status-text');
-
-        if (status === 'connected') {
-            // NOTE: 'connected' class is kept for Playwright test detection
-            if (indicator) indicator.className = 'status-indicator connected w-2 h-2 rounded-full bg-st-ok animate-pulse';
-            if (text) {
-                text.textContent = 'Connected';
-                text.className = 'status-text text-[10px] st-ok font-bold uppercase tracking-widest';
-            }
-        } else {
-            // NOTE: 'disconnected' class is kept for Playwright test detection
-            if (indicator) indicator.className = 'status-indicator disconnected w-2 h-2 rounded-full bg-st-err';
-            if (text) {
-                text.textContent = 'Disconnected';
-                text.className = 'status-text text-[10px] st-err font-bold uppercase tracking-widest';
-            }
+        const age = document.querySelector('.feed-age');
+        const health = this.feedHealth(now);
+        const tone = health === 'disconnected' ? 'err' : health === 'stale' ? 'warn' : 'ok';
+        // NOTE: 'connected' / 'disconnected' classes are kept for Playwright test detection
+        const socketClass = health === 'disconnected' ? 'disconnected' : 'connected';
+        if (indicator) {
+            const pulse = health === 'fresh' || health === 'never' ? ' animate-pulse' : '';
+            indicator.className = `status-indicator ${socketClass} w-2 h-2 rounded-full bg-st-${tone}${pulse}`;
         }
+        if (text) {
+            text.textContent = 'Live feed';
+            text.className = `status-text text-[10px] st-${tone} font-bold uppercase tracking-widest`;
+            text.dataset.feed = health;
+        }
+        if (!age) return;
+        let label = '';
+        if (health === 'disconnected') label = 'disconnected';
+        else if (this.lastMessageAt == null) label = health === 'stale' ? 'stale · no message yet' : 'no message yet';
+        else {
+            const ago = QueueHealth.formatDuration(Math.max(0, (now - this.lastMessageAt) / 1000));
+            label = health === 'stale' ? `stale · ${ago} ago` : `${ago} ago`;
+        }
+        age.textContent = label;
+        age.dataset.feed = health;
+        age.title = this.lastMessageAt == null ? 'No message has arrived on this connection'
+            : `Last message at ${new Date(this.lastMessageAt).toLocaleString()}`;
     }
 
     // The header's operational status, from the attention items and the services reported.
@@ -1221,6 +1261,7 @@ class Dashboard {
         const changed = stale !== this.stale;
         this.stale = stale;
         this.renderReadingAge(age);
+        this.renderFeedStatus(now);
         if (changed) {
             this.updateAttention();
             this.announceReading();

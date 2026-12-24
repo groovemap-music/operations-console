@@ -517,9 +517,9 @@ class TestDashboardUI:
         connection_status = page.locator(".connection-status")
         expect(connection_status).to_be_visible(timeout=10000)
 
-        # Status text changes to "Connected" once the WS handshake completes
+        # Status text reads "Live feed" once the WS handshake completes
         status_text = page.locator(".status-text")
-        expect(status_text).to_have_text("Connected", timeout=15000)
+        expect(status_text).to_have_text("Live feed", timeout=15000)
 
         # Status indicator acquires the .connected class
         status_indicator = page.locator(".status-indicator")
@@ -530,7 +530,7 @@ class TestDashboardUI:
         sign_in(page)
         freeze_live_feed(page)
         expect(page.locator("#activityLog")).to_be_visible(timeout=10000)
-        expect(page.locator(".status-text")).to_have_text("Connected", timeout=15000)
+        expect(page.locator(".status-text")).to_have_text("Live feed", timeout=15000)
         expect(page.locator("#activityLog")).not_to_contain_text("Connected to dashboard")
 
         fake_catalog(

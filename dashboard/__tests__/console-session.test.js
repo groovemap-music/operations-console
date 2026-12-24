@@ -773,6 +773,6 @@ describe('dashboard.js reads only inside a session', () => {
         expect(socket.closedWith).toBe(1000);
         expect(FakeWebSocket.instances).toHaveLength(1);
         expect(fetchMock.mock.calls.length).toBe(callsBefore);
-        expect(document.querySelector('.status-text').textContent).toBe('Disconnected');
+        expect(document.querySelector('.status-text').dataset.feed).toBe('disconnected');
     });
 });

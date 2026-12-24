@@ -144,9 +144,9 @@ describe('System Event Log', () => {
             await dashboard.initializeWebSocket();
             const socket = FakeSocket.last;
             socket.onopen();
-            expect(document.querySelector('.status-text').textContent).toBe('Connected');
+            expect(document.querySelector('.status-text').dataset.feed).not.toBe('disconnected');
             socket.onclose({ code: 1006 });
-            expect(document.querySelector('.status-text').textContent).not.toBe('Connected');
+            expect(document.querySelector('.status-text').dataset.feed).toBe('disconnected');
             expect(dashboard.reconnect).toHaveBeenCalled();
 
             dashboard.ws = null;
