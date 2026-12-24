@@ -102,7 +102,9 @@ build: web-build
 install-check: build
     bash scripts/install-check.sh
 
-license-check:
+# Checks the wheel for the current version, so it builds first: CI runs this as its own step,
+# and a dist/ left from an earlier version is stale.
+license-check: build
     uv run python scripts/check-license.py
     uv run pip-licenses --format=json | uv run python scripts/check_dependency_licenses.py
 
