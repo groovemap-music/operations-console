@@ -563,7 +563,7 @@ class TestTracesDisabledWithEndpointSet:
         telemetry.shutdown_telemetry(timeout_s=0.1)
         console_telemetry.reset_instruments()
         try:
-            provider = telemetry.setup_telemetry("dashboard")
+            provider = telemetry.setup_telemetry("operations-console")
 
             # Metrics half: a real SDK provider is installed, so measurements are exported.
             assert provider is not None

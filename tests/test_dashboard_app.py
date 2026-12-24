@@ -10,6 +10,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from dashboard import __version__
 from dashboard.dashboard import (
     ACTIVE_POLL_SECONDS,
     HEALTH_STALE_SECONDS,
@@ -1232,7 +1233,8 @@ class TestFastAPIEndpoints:
             assert response.status_code == 200
             data = response.json()
             assert data["status"] == "healthy"
-            assert data["service"] == "dashboard"
+            assert data["service"] == "operations-console"
+            assert data["version"] == __version__
             assert "timestamp" in data
             assert data["last_cycle_at"] is None  # nothing published yet: the age runs from startup
             assert 0 <= data["last_cycle_age_seconds"] < HEALTH_STALE_SECONDS
@@ -1733,7 +1735,7 @@ class TestMainEntryPoint:
 
             main()
 
-        mock_setup_logging.assert_called_once_with("dashboard", log_file=Path("/logs/dashboard.log"))
+        mock_setup_logging.assert_called_once_with("operations-console", log_file=Path("/logs/dashboard.log"))
         mock_run.assert_called_once_with(
             "dashboard.dashboard:app",
             host="0.0.0.0",  # noqa: S104

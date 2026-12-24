@@ -18,11 +18,12 @@ RUN uv venv /app/.venv && \
 
 FROM ${PYTHON_IMAGE}
 ARG BUILD_DATE
-ARG BUILD_VERSION=0.1.0
+ARG BUILD_VERSION
 ARG VCS_REF
 
 RUN case "${VCS_REF}" in *[!0-9a-f]*|"") exit 1 ;; esac && \
-    [ "${#VCS_REF}" -eq 40 ]
+    [ "${#VCS_REF}" -eq 40 ] && \
+    [ -n "${BUILD_VERSION}" ]
 
 LABEL org.opencontainers.image.title="operations-console" \
       org.opencontainers.image.description="Privileged administration and monitoring console" \

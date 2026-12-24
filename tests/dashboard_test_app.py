@@ -18,6 +18,7 @@ from unittest.mock import patch
 from fastapi import FastAPI  # noqa: TC002  # FastAPI resolves lifespan annotations at runtime.
 from fastapi.responses import JSONResponse
 
+from dashboard import __version__
 from dashboard import dashboard as console
 from dashboard.catalog_contract import DISCOGS_EXCHANGE_PREFIX, MUSICBRAINZ_EXCHANGE_PREFIX
 from dashboard.config import DashboardConfig
@@ -185,8 +186,8 @@ def create_test_app(include_musicbrainz: bool = True, parked_marker: bool = Fals
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
-        title="GrooveMap Dashboard",
-        version="0.1.0",
+        title="GrooveMap Operations Console",
+        version=__version__,
         default_response_class=JSONResponse,
         lifespan=_lifespan(include_musicbrainz, parked_marker, include_discogs),
     )
