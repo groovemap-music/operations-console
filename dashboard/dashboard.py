@@ -396,6 +396,8 @@ class DashboardApp:
         )
         self.neo4j_driver: AsyncResilientNeo4jDriver | None = None
         self.postgres_conn: AsyncResilientPostgreSQL | None = None
+        # Datastores whose last read succeeded: "connected" is logged on the transition, not per poll.
+        self._connected: set[str] = set()
         self.update_task: asyncio.Task | None = None
         # One PostgreSQL connection serves both the datastore reading and the embeddings record.
         self._postgres_lock: asyncio.Lock | None = None
@@ -471,6 +473,14 @@ class DashboardApp:
         self.published_at = time.monotonic()
         return events
 
+    def _note_reachable(self, datastore: str, reachable: bool) -> None:
+        """Log "connected" on the first successful read of ``datastore``, and again after a recovery."""
+        if not reachable:
+            self._connected.discard(datastore)
+        elif datastore not in self._connected:
+            self._connected.add(datastore)
+            logger.info("Connected to %s", datastore)
+
     async def startup(self) -> None:
         """Initialize connections on startup."""
         try:
@@ -480,7 +490,7 @@ class DashboardApp:
                 max_retries=5,
                 **neo4j_security_kwargs(),
             )
-            logger.info("🔗 Connected to Neo4j with resilient driver")
+            logger.info("🔗 Neo4j client created (not yet connected)")
 
             console_telemetry.register_neo4j_gauges(self.neo4j_driver)
 
@@ -496,7 +506,7 @@ class DashboardApp:
                 },
                 max_retries=5,
             )
-            logger.info("🐘 Connected to PostgreSQL with resilient connection")
+            logger.info("🐘 PostgreSQL client created (not yet connected)")
 
             self.update_task = asyncio.create_task(self.collect_metrics_loop())
             logger.info("📊 Started metrics collection")
@@ -817,6 +827,7 @@ class DashboardApp:
                         # pg_database_size is NULL for a database that does not exist: not measured, not 0 MB.
                         raw_bytes: int | None = result[0] if result else None
                 db_size = _database_size(raw_bytes)
+                self._note_reachable("PostgreSQL", True)
                 return DatabaseInfo(
                     name="PostgreSQL",
                     status="healthy",
@@ -827,6 +838,7 @@ class DashboardApp:
                 )
             except Exception as e:
                 poll.failed(e)
+                self._note_reachable("PostgreSQL", False)
                 return DatabaseInfo(
                     name="PostgreSQL", status="unhealthy", connection_count=None, size=None, error=str(e), answered_at=datetime.now(UTC)
                 )
@@ -869,6 +881,7 @@ class DashboardApp:
                         else "unknown (APOC unavailable)"
                     )
 
+                self._note_reachable("Neo4j", True)
                 return DatabaseInfo(
                     name="Neo4j",
                     status="healthy",
@@ -881,6 +894,7 @@ class DashboardApp:
                 )
             except Exception as e:
                 poll.failed(e)
+                self._note_reachable("Neo4j", False)
                 return DatabaseInfo(name="Neo4j", status="unhealthy", connection_count=None, size=None, error=str(e), answered_at=datetime.now(UTC))
 
     async def broadcast_metrics(self, metrics: SystemMetrics) -> None:
