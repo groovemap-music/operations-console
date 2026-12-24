@@ -299,6 +299,21 @@
             background: var(--accent);
             color: var(--on-accent);
         }
+        .tab-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+        /* The tab bar's clipped edges: each side with tabs past it fades out under an arrow that pages
+           the bar that way. admin.js (TabStrip) shows them from the bar's scroll position, so an edge
+           with nothing past it has neither. The card clips the bar to its rounded corners. */
+        .tab-strip { position: relative; overflow: hidden; }
+        .tab-bar { scrollbar-width: none; }
+        .tab-bar::-webkit-scrollbar { display: none; }
+        .tab-scroll {
+            position: absolute; top: 0; bottom: 0; z-index: 1; width: 48px; display: flex; align-items: center;
+            border: 0; padding: 0 6px; cursor: pointer; color: var(--text-high);
+        }
+        .tab-scroll[hidden] { display: none; }
+        .tab-scroll:hover { color: var(--accent); }
+        .tab-scroll-prev { left: 0; justify-content: flex-start; background: linear-gradient(to right, var(--card-bg) 45%, transparent); }
+        .tab-scroll-next { right: 0; justify-content: flex-end; background: linear-gradient(to left, var(--card-bg) 45%, transparent); }
 
         /* Extraction Analysis sub-view toggle buttons */
         .ea-view-btn { color: var(--text-dim); background: transparent; border: 1px solid var(--border-color); cursor: pointer; display: inline-flex; align-items: center; gap: 0.25rem; min-width: 6rem; justify-content: center; }
@@ -382,8 +397,17 @@
         .attention-toggle { font: inherit; font-size: 12px; font-weight: 700; color: var(--mx-accent); background: none; border: 0; cursor: pointer; padding: 2px 4px; }
         .attention-note { margin: 4px 0 0; font-size: 12px; color: var(--mx-warn); }
         .attention-note::before { content: "▲ "; }
-        /* Capped so the tabs stay reachable below even a long list. */
+        /* Capped so the tabs stay reachable below even a long list; "N more" under it counts the items
+           past the cap and lifts it. */
         .attention-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; max-height: 30vh; overflow-y: auto; }
+        .attention-list[data-show-all] { max-height: none; overflow-y: visible; }
+        .attention-more { margin-top: 4px; }
+        .attention-more::after { content: " ▾"; }
+        .attention-more[aria-expanded="true"]::after { content: " ▴"; }
+        /* On a phone (dashboard.js ATTENTION_COMPACT_QUERY) the summary keeps to one line: total and critical. */
+        @media (max-width: 640px), (max-height: 479px) {
+            .attention-summary-warn { display: none; }
+        }
         .attention-link {
             display: block; width: 100%; text-align: left; font: inherit; color: inherit; background: none; border: 0;
             border-radius: 6px; padding: 4px 6px; cursor: pointer; text-decoration: none; overflow-wrap: anywhere;
@@ -760,48 +784,62 @@
         </section>
 
         <!-- Attention bar: every critical and warning item, at the top of every tab. Hidden (quiet and
-             empty) when nothing is wrong; filled by dashboard.js from the live feed and /api/alerts. -->
+             empty) when nothing is wrong; filled by dashboard.js from the live feed and /api/alerts.
+             On a phone it starts as its one-line summary; #attention-announce says when items arrive. -->
         <section id="attention-bar" class="attention-bar" aria-label="Needs attention" hidden>
             <div class="attention-head">
-                <strong id="attention-summary" role="status"></strong>
+                <strong id="attention-summary"></strong>
                 <button id="attention-toggle" type="button" class="attention-toggle" aria-controls="attention-list" aria-expanded="true" hidden>Hide</button>
             </div>
             <p id="attention-note" class="attention-note" hidden></p>
             <ul id="attention-list" class="attention-list"></ul>
+            <button id="attention-more" type="button" class="attention-toggle attention-more" aria-controls="attention-list" aria-expanded="false" hidden></button>
         </section>
+        <p id="attention-announce" class="sr-only" role="status"></p>
 
-        <nav class="flex items-center gap-2 mb-6 dashboard-card p-2 overflow-x-auto whitespace-nowrap">
-            <button class="tab-btn active" data-tab="overview" id="tab-btn-overview">
-                <span class="material-symbols-outlined text-sm">monitoring</span> Overview
+        <!-- The tab bar scrolls sideways when the tabs are wider than the screen. A fade and an arrow
+             mark each edge that has tabs past it (admin.js TabStrip); the arrows are for pointer and
+             touch, the keyboard moves along the tablist with the arrow keys, Home and End. -->
+        <div id="tab-strip" class="tab-strip mb-6 dashboard-card">
+            <button type="button" class="tab-scroll tab-scroll-prev" data-tab-scroll="prev" tabindex="-1" aria-hidden="true" title="Earlier tabs" hidden>
+                <span class="material-symbols-outlined">chevron_left</span>
             </button>
-            <button class="tab-btn" data-tab="extractions" id="tab-btn-extractions">
-                <span class="material-symbols-outlined text-sm">rocket_launch</span> Extractions
+            <nav id="tab-bar" class="tab-bar flex items-center gap-2 p-2 overflow-x-auto whitespace-nowrap" role="tablist" aria-label="Console sections">
+                <button type="button" class="tab-btn active" data-tab="overview" id="tab-btn-overview" role="tab" aria-selected="true" aria-controls="tab-overview" tabindex="0">
+                    <span class="material-symbols-outlined text-sm" aria-hidden="true">monitoring</span> Overview
+                </button>
+                <button type="button" class="tab-btn" data-tab="extractions" id="tab-btn-extractions" role="tab" aria-selected="false" aria-controls="tab-extractions" tabindex="-1">
+                    <span class="material-symbols-outlined text-sm" aria-hidden="true">rocket_launch</span> Extractions
+                </button>
+                <button type="button" class="tab-btn" data-tab="dlq" id="tab-btn-dlq" role="tab" aria-selected="false" aria-controls="tab-dlq" tabindex="-1">
+                    <span class="material-symbols-outlined text-sm" aria-hidden="true">delete_sweep</span> DLQ Management
+                </button>
+                <button type="button" class="tab-btn" data-tab="users" id="tab-btn-users" role="tab" aria-selected="false" aria-controls="tab-users" tabindex="-1">
+                    <span class="material-symbols-outlined text-sm" aria-hidden="true">group</span> User Activity
+                </button>
+                <button type="button" class="tab-btn" data-tab="storage" id="tab-btn-storage" role="tab" aria-selected="false" aria-controls="tab-storage" tabindex="-1">
+                    <span class="material-symbols-outlined text-sm" aria-hidden="true">database</span> Storage
+                </button>
+                <button type="button" class="tab-btn" data-tab="queue-trends" id="tab-btn-queue-trends" role="tab" aria-selected="false" aria-controls="tab-queue-trends" tabindex="-1">
+                    <span class="material-symbols-outlined text-sm" aria-hidden="true">show_chart</span> Queue Trends
+                </button>
+                <button type="button" class="tab-btn" data-tab="system-health" id="tab-btn-system-health" role="tab" aria-selected="false" aria-controls="tab-system-health" tabindex="-1">
+                    <span class="material-symbols-outlined text-sm" aria-hidden="true">monitor_heart</span> System Health
+                </button>
+                <button type="button" class="tab-btn" data-tab="audit-log" id="tab-btn-audit-log" role="tab" aria-selected="false" aria-controls="tab-audit-log" tabindex="-1">
+                    <span class="material-symbols-outlined text-sm" aria-hidden="true">history</span> Audit Log
+                </button>
+                <button type="button" class="tab-btn" data-tab="extraction-analysis" id="tab-btn-extraction-analysis" role="tab" aria-selected="false" aria-controls="tab-extraction-analysis" tabindex="-1">
+                    <span class="material-symbols-outlined text-sm" aria-hidden="true">analytics</span> Extraction Analysis
+                </button>
+                <button type="button" class="tab-btn" data-tab="ledger" id="tab-btn-ledger" role="tab" aria-selected="false" aria-controls="tab-ledger" tabindex="-1">
+                    <span class="material-symbols-outlined text-sm" aria-hidden="true">account_tree</span> Ledger
+                </button>
+            </nav>
+            <button type="button" class="tab-scroll tab-scroll-next" data-tab-scroll="next" tabindex="-1" aria-hidden="true" title="Later tabs" hidden>
+                <span class="material-symbols-outlined">chevron_right</span>
             </button>
-            <button class="tab-btn" data-tab="dlq" id="tab-btn-dlq">
-                <span class="material-symbols-outlined text-sm">delete_sweep</span> DLQ Management
-            </button>
-            <button class="tab-btn" data-tab="users" id="tab-btn-users">
-                <span class="material-symbols-outlined text-sm">group</span> User Activity
-            </button>
-            <button class="tab-btn" data-tab="storage" id="tab-btn-storage">
-                <span class="material-symbols-outlined text-sm">database</span> Storage
-            </button>
-            <button class="tab-btn" data-tab="queue-trends" id="tab-btn-queue-trends">
-                <span class="material-symbols-outlined text-sm">show_chart</span> Queue Trends
-            </button>
-            <button class="tab-btn" data-tab="system-health" id="tab-btn-system-health">
-                <span class="material-symbols-outlined text-sm">monitor_heart</span> System Health
-            </button>
-            <button class="tab-btn" data-tab="audit-log" id="tab-btn-audit-log">
-                <span class="material-symbols-outlined text-sm">history</span> Audit Log
-            </button>
-            <button class="tab-btn" data-tab="extraction-analysis" id="tab-btn-extraction-analysis">
-                <span class="material-symbols-outlined text-sm">analytics</span> Extraction Analysis
-            </button>
-            <button class="tab-btn" data-tab="ledger" id="tab-btn-ledger">
-                <span class="material-symbols-outlined text-sm">account_tree</span> Ledger
-            </button>
-        </nav>
+        </div>
 
         <!-- One time range for every history view (Queue Trends, System Health), served from VictoriaMetrics -->
         <div id="console-range-bar" class="flex flex-wrap items-center gap-2 mb-6" style="display:none">
@@ -817,7 +855,7 @@
         <!-- ============================================================
              TAB: OVERVIEW (live pipeline, queue, and datastore view)
              ============================================================ -->
-        <div id="tab-overview" class="space-y-8" data-stale="false">
+        <div id="tab-overview" role="tabpanel" aria-labelledby="tab-btn-overview" class="space-y-8" data-stale="false">
 
             <!-- Shown when no reading has arrived for READING_STALE_SECONDS: the figures below are then
                  the last reading, dimmed, not live. -->
@@ -972,7 +1010,7 @@
         <!-- ============================================================
              TAB: EXTRACTIONS
              ============================================================ -->
-        <div id="tab-extractions" class="space-y-6" style="display:none">
+        <div id="tab-extractions" role="tabpanel" aria-labelledby="tab-btn-extractions" class="space-y-6" style="display:none">
 
             <!-- Extraction Control -->
             <section class="dashboard-card p-6">
@@ -1025,7 +1063,7 @@
         <!-- ============================================================
              TAB: DLQ MANAGEMENT
              ============================================================ -->
-        <div id="tab-dlq" class="space-y-6" style="display:none">
+        <div id="tab-dlq" role="tabpanel" aria-labelledby="tab-btn-dlq" class="space-y-6" style="display:none">
 
             <section class="dashboard-card p-6">
                 <div class="flex items-center justify-between mb-6 border-b b-theme pb-4 card-head">
@@ -1041,7 +1079,7 @@
         <!-- ============================================================
              TAB: USER ACTIVITY
              ============================================================ -->
-        <div id="tab-users" class="space-y-6" style="display:none">
+        <div id="tab-users" role="tabpanel" aria-labelledby="tab-btn-users" class="space-y-6" style="display:none">
 
             <section class="dashboard-card p-6">
                 <div class="flex items-center justify-between mb-6 border-b b-theme pb-4 card-head">
@@ -1130,7 +1168,7 @@
         <!-- ============================================================
              TAB: STORAGE UTILIZATION
              ============================================================ -->
-        <div id="tab-storage" class="space-y-6" style="display:none">
+        <div id="tab-storage" role="tabpanel" aria-labelledby="tab-btn-storage" class="space-y-6" style="display:none">
 
             <section class="dashboard-card p-6">
                 <div class="flex items-center justify-between mb-6 border-b b-theme pb-4 card-head">
@@ -1281,7 +1319,7 @@
         <!-- ============================================================
              TAB: QUEUE TRENDS
              ============================================================ -->
-        <div id="tab-queue-trends" class="space-y-6" style="display:none">
+        <div id="tab-queue-trends" role="tabpanel" aria-labelledby="tab-btn-queue-trends" class="space-y-6" style="display:none">
 
             <section class="dashboard-card p-6">
                 <div class="flex items-center justify-between mb-6 border-b b-theme pb-4 card-head">
@@ -1329,7 +1367,7 @@
         <!-- ============================================================
              TAB: SYSTEM HEALTH
              ============================================================ -->
-        <div id="tab-system-health" class="space-y-6" style="display:none">
+        <div id="tab-system-health" role="tabpanel" aria-labelledby="tab-btn-system-health" class="space-y-6" style="display:none">
 
             <section class="dashboard-card p-6">
                 <div class="flex items-center justify-between mb-6 border-b b-theme pb-4 card-head">
@@ -1395,7 +1433,7 @@
         </div><!-- /tab-system-health -->
 
         <!-- Audit Log Tab -->
-        <div id="tab-audit-log" class="space-y-6" style="display:none">
+        <div id="tab-audit-log" role="tabpanel" aria-labelledby="tab-btn-audit-log" class="space-y-6" style="display:none">
             <section class="dashboard-card p-6">
                 <div class="flex items-center justify-between mb-6 border-b b-theme pb-4 card-head">
                     <h3 class="text-sm font-semibold flex items-center gap-2">
@@ -1450,7 +1488,7 @@
         <!-- ============================================================
              TAB: EXTRACTION ANALYSIS
              ============================================================ -->
-        <div id="tab-extraction-analysis" class="space-y-6" style="display:none">
+        <div id="tab-extraction-analysis" role="tabpanel" aria-labelledby="tab-btn-extraction-analysis" class="space-y-6" style="display:none">
 
             <!-- Sub-view toggle + version selector -->
             <section class="dashboard-card p-4">
@@ -1700,7 +1738,7 @@
         <!-- ============================================================
              TAB: LEDGER (Identity Ledger, design ADR 0016 section 7)
              ============================================================ -->
-        <div id="tab-ledger" class="space-y-6" style="display:none">
+        <div id="tab-ledger" role="tabpanel" aria-labelledby="tab-btn-ledger" class="space-y-6" style="display:none">
 
             <!-- Until the ledger's first refresh catalog-api answers 503; the tab waits and asks again -->
             <p id="ledger-building" class="dashboard-card p-4 text-xs flex items-center gap-2" role="status" style="display:none">

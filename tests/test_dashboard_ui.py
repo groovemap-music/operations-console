@@ -6,7 +6,7 @@ import re
 import pytest
 from playwright.sync_api import Page, Route, expect
 
-from tests.e2e_console import CONSOLE_URL, DATA_ROUTES, fake_catalog, freeze_live_feed, sign_in
+from tests.e2e_console import CONSOLE_URL, DATA_ROUTES, fake_catalog, freeze_live_feed, open_attention, sign_in
 
 
 DESKTOP = {"width": 1440, "height": 900}
@@ -252,6 +252,7 @@ class TestDashboardUI:
         expect(page.locator("#job-schema-init .ph-badge")).to_have_text("Not monitored")
         expect(page.locator("#job-embeddings .ph-detail")).to_contain_text("discogs-2026-09")
         expect(page.locator("#attention-summary")).to_have_text("1 item needs attention · 1 critical · 0 warning")
+        open_attention(page)
         expect(page.get_by_role("button", name=re.compile(r"catalog-api is unreachable"))).to_be_visible()
         page.locator("#platform-health").scroll_into_view_if_needed()
         expect(page.locator("#platform-health")).to_be_visible()
@@ -297,10 +298,14 @@ class TestDashboardUI:
         expect(page.locator("#operational-status-text")).to_have_text("Critical")
 
     def test_phone_surfaces_a_musicbrainz_fault_without_a_scroll(self, page: Page) -> None:
-        """At 390 x 844 the matrices start below the fold, but every fault is on the first screen."""
+        """At 390 x 844 the bar starts as its summary; one tap lists every fault on the first screen."""
         show_scenario(page, PHONE)
         bar = page.locator("#attention-bar")
         expect(bar).to_be_visible()
+        assert page.evaluate("() => window.scrollY") == 0
+        expect(page.locator("#attention-summary")).to_have_text("3 items need attention · 2 critical · 1 warning")
+        expect(page.locator("#attention-list")).to_be_hidden()
+        open_attention(page)
         assert page.evaluate("() => window.scrollY") == 0
         matrix_top = page.locator('[data-matrix="discogs"]').bounding_box()["y"]
         for name in (

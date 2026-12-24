@@ -322,6 +322,110 @@ function _emptyRow(colSpan, message) {
     return tr;
 }
 
+// ─── Tab bar ──────────────────────────────────────────────────────────────────
+//
+// The ten tabs are wider than a phone, and at 1440 px the last one is cut to its first letters. The
+// bar scrolls sideways; this marks each edge that has tabs past it with a fade and an arrow that
+// pages the bar that way, keeps the chosen tab clear of those fades, and gives the bar the ARIA
+// tablist keyboard model: one tab stop, arrow keys, Home and End.
+class TabStrip {
+    // How far past an edge a tab must reach before that edge counts as clipped (sub-pixel layout).
+    static EDGE_SLACK_PX = 1;
+    // Room kept beside a revealed tab so it never sits under an edge's fade and arrow (.tab-scroll width).
+    static CUE_PX = 48;
+
+    // Which edges of a scrolled box have content past them.
+    static clipping({ scrollLeft, scrollWidth, clientWidth }) {
+        const slack = TabStrip.EDGE_SLACK_PX;
+        return { start: scrollLeft > slack, end: scrollWidth - clientWidth - scrollLeft > slack };
+    }
+
+    // The scrollLeft that brings `item` (a viewport box) fully into `bar` (another), clear of the cues.
+    static revealOffset({ scrollLeft, bar, item, cue = TabStrip.CUE_PX }) {
+        if (item.left < bar.left + cue) return scrollLeft - (bar.left + cue - item.left);
+        if (item.right > bar.right - cue) return scrollLeft + (item.right - (bar.right - cue));
+        return scrollLeft;
+    }
+
+    static attach(bar, onSelect) {
+        return bar ? new TabStrip(bar, onSelect) : null;
+    }
+
+    constructor(bar, onSelect) {
+        this.bar = bar;
+        this.onSelect = onSelect;
+        const strip = bar.parentElement;
+        this.prev = strip?.querySelector('[data-tab-scroll="prev"]') || null;
+        this.next = strip?.querySelector('[data-tab-scroll="next"]') || null;
+        this.prev?.addEventListener('click', () => this.page(-1));
+        this.next?.addEventListener('click', () => this.page(1));
+        bar.addEventListener('scroll', () => this.update(), { passive: true });
+        bar.addEventListener('keydown', (event) => this.onKeydown(event));
+        window.addEventListener('resize', () => this.update());
+        // The bar's own box, and each tab's: a label can widen (the web fonts arriving, a zoom) while
+        // the bar keeps its size.
+        if (typeof ResizeObserver === 'function') {
+            const observer = new ResizeObserver(() => this.update());
+            for (const el of [bar, ...this.tabs()]) observer.observe(el);
+        }
+        document.fonts?.ready?.then(() => this.update());
+        this.update();
+    }
+
+    tabs() {
+        return [...this.bar.querySelectorAll('[role="tab"]')];
+    }
+
+    // Show the cue on each clipped edge, and only there.
+    update() {
+        const { start, end } = TabStrip.clipping(this.bar);
+        if (this.prev) this.prev.hidden = !start;
+        if (this.next) this.next.hidden = !end;
+    }
+
+    // Scroll most of a bar's width that way, keeping a tab of overlap.
+    page(direction) {
+        const left = direction * Math.max(this.bar.clientWidth - 2 * TabStrip.CUE_PX, TabStrip.CUE_PX);
+        const behavior = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+        if (typeof this.bar.scrollBy === 'function') this.bar.scrollBy({ left, behavior });
+        else this.bar.scrollLeft += left;
+        this.update();
+    }
+
+    // Mark `name` as the selected tab, make it the bar's one tab stop, and scroll it into view.
+    select(name) {
+        let chosen = null;
+        for (const tab of this.tabs()) {
+            const selected = tab.dataset.tab === name;
+            tab.setAttribute('aria-selected', String(selected));
+            tab.tabIndex = selected ? 0 : -1;
+            if (selected) chosen = tab;
+        }
+        if (chosen) this.reveal(chosen);
+    }
+
+    // Sideways only: the page itself never scrolls to show a tab.
+    reveal(tab) {
+        const offset = TabStrip.revealOffset({
+            scrollLeft: this.bar.scrollLeft, bar: this.bar.getBoundingClientRect(), item: tab.getBoundingClientRect(),
+        });
+        if (offset !== this.bar.scrollLeft) this.bar.scrollLeft = offset;
+        this.update();
+    }
+
+    onKeydown(event) {
+        const tabs = this.tabs();
+        const index = tabs.indexOf(event.target.closest?.('[role="tab"]'));
+        if (index < 0) return;
+        const last = tabs.length - 1;
+        const target = { ArrowRight: index === last ? 0 : index + 1, ArrowLeft: index === 0 ? last : index - 1, Home: 0, End: last }[event.key];
+        if (target === undefined) return;
+        event.preventDefault();
+        tabs[target].focus({ preventScroll: true });
+        this.onSelect(tabs[target].dataset.tab);
+    }
+}
+
 class AdminDashboardState {
     constructor() {
         // Bumped whenever a session starts or ends, so an answer about an earlier one is ignored.
@@ -463,6 +567,7 @@ class AdminInteractions {
         document.querySelectorAll('.tab-btn').forEach(btn => {
             btn.addEventListener('click', () => this.switchTab(btn.dataset.tab));
         });
+        this.tabStrip = TabStrip.attach(document.getElementById('tab-bar'), (name) => this.switchTab(name));
 
         document.querySelectorAll('.collapsible-header').forEach(header => {
             header.addEventListener('click', () => {
@@ -616,6 +721,7 @@ class AdminInteractions {
         document.querySelectorAll('.tab-btn').forEach(btn => {
             btn.classList.toggle('active', btn.dataset.tab === tabName);
         });
+        this.tabStrip?.select(tabName);
 
         const panels = ['overview', 'extractions', 'dlq', 'users', 'storage', 'queue-trends', 'system-health', 'audit-log', 'extraction-analysis', 'ledger'];
         panels.forEach(name => {

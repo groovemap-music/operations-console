@@ -19,7 +19,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from tests.conftest import _server_log, _start_server, _stop_server, _wait_until_ready
-from tests.e2e_console import free_port
+from tests.e2e_console import free_port, open_attention
 from tests.fake_catalog_api import ADMIN_EMAIL, ADMIN_PASSWORD
 
 
@@ -78,6 +78,8 @@ class TestAwaitingExtractionComplete:
         # Tableinator does not report the field: a real fault, critical, with an attention item.
         expect(tableinator).to_have_attribute("data-state", "crit", timeout=10000)
         expect(tableinator).to_have_attribute("data-kind", "no-consumer")
+        # The iPhone project's viewport starts the bar collapsed to its summary.
+        open_attention(page)
         expect(page.locator('[data-attention-id="queue:groovemap-discogs-tableinator-artists"]')).to_be_visible()
 
         # Graphinator lists the type: an expected wait, not critical and not on the attention bar.
