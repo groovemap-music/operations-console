@@ -530,6 +530,7 @@ STATIC_ALLOWLIST = {
     "index.html",
     "dashboard.js",
     "admin.js",
+    "theme.js",
     "tailwind.css",
     "fonts/jura-latin-300-normal.woff2",
     "fonts/jura-latin-400-normal.woff2",
