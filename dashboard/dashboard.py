@@ -618,7 +618,7 @@ class DashboardApp:
             if database is not None
         ]
         platform = self._platform_reading.value or []
-        pipelines = {name: reading.value for name, reading in self._pipeline_readings.items() if reading.value is not None}
+        pipelines = {name: self._pipeline_of(reading, PIPELINE_CONFIGS[name]) for name, reading in self._pipeline_readings.items()}
         return SystemMetrics(
             pipelines=pipelines,
             databases=databases,
@@ -649,6 +649,26 @@ class DashboardApp:
             error=f"no answer for {silent:.0f} s",
             answered_at=last.answered_at if last is not None else None,
             no_answer_seconds=round(silent, 1),
+        )
+
+    @staticmethod
+    def _pipeline_of(reading: Reading[PipelineMetrics], config: dict) -> PipelineMetrics:
+        """A pipeline's last answer; one that has never answered is down, with every service not answering.
+
+        Every configured pipeline is in the snapshot, so no route reports a pipeline as absent
+        because its reading has not come back yet.
+        """
+        if reading.value is not None:
+            return reading.value
+        error = f"no answer for {reading.silent_for():.0f} s"
+        return PipelineMetrics(
+            services=[
+                ServiceStatus(name=name, status="unknown", last_seen=None, current_task=None, progress=None, error=error)
+                for name, _url in config["services"]
+            ],
+            queues=[],
+            queues_available=False,
+            down=True,
         )
 
     @staticmethod
@@ -1086,51 +1106,66 @@ async def health_check() -> JSONResponse:
     return JSONResponse(status_code=200 if healthy else 503, content=content)
 
 
+async def current_metrics() -> SystemMetrics | None:
+    """The snapshot every pipeline route serves: the live loop's latest, or one collected now before the first.
+
+    ``/api/metrics``, ``/api/services`` and ``/api/queues`` all read it, so they cannot disagree about
+    which pipelines exist or which are down. None when the console has no dashboard.
+    """
+    if not dashboard:
+        return None
+    dashboard.note_snapshot_read()
+    if dashboard.latest_metrics:
+        return dashboard.latest_metrics
+    return await dashboard.collect_all_metrics()
+
+
 @app.get("/api/metrics", dependencies=_SESSION_REQUIRED)
 async def get_metrics() -> JSONResponse:
     """Get current system metrics."""
-    if dashboard:
-        dashboard.note_snapshot_read()
-    if dashboard and dashboard.latest_metrics:
-        return JSONResponse(content=dashboard.latest_metrics.model_dump(mode="json"))
-    elif dashboard:
-        # Collect metrics on demand if not available
-        metrics = await dashboard.collect_all_metrics()
-        return JSONResponse(content=metrics.model_dump(mode="json"))
-    else:
-        return JSONResponse(content={})
+    metrics = await current_metrics()
+    return JSONResponse(content=metrics.model_dump(mode="json") if metrics else {})
 
 
 @app.get("/api/services", dependencies=_SESSION_REQUIRED)
 async def get_services() -> JSONResponse:
-    """Get service statuses grouped by pipeline."""
-    if not dashboard:
+    """Every pipeline's service statuses and ``down`` flag, from the same snapshot as ``/api/metrics``.
+
+    A pipeline none of whose services answered is listed with ``down: true``; its services carry
+    ``last_seen: null`` and the reason in ``error``, exactly as ``/api/metrics`` reports them.
+    """
+    metrics = await current_metrics()
+    if metrics is None:
         return JSONResponse(content={})
-    result = {}
-    for pipeline_name, config in PIPELINE_CONFIGS.items():
-        services = await dashboard.get_service_statuses(config["services"])
-        if any(s.status != "unknown" for s in services):
-            result[pipeline_name] = [s.model_dump(mode="json") for s in services]
-    return JSONResponse(content=result)
+    return JSONResponse(
+        content={
+            name: {"down": pipeline.down, "services": [s.model_dump(mode="json") for s in pipeline.services]}
+            for name, pipeline in metrics.pipelines.items()
+        }
+    )
 
 
 @app.get("/api/queues", dependencies=_SESSION_REQUIRED)
 async def get_queues() -> JSONResponse:
-    """Get queue information grouped by pipeline from the live loop's latest snapshot.
+    """Every pipeline's queues and ``down`` flag, from the same snapshot as ``/api/metrics``.
 
     Serving the snapshot (rather than scraping per request) keeps the rate window at the loop's
-    two-second poll. A pipeline whose scrape failed is null: unavailable, not an empty pipeline.
+    two-second poll. A pipeline whose scrape failed has ``queues_available: false`` and
+    ``queues: null``: unavailable, not an empty pipeline.
     """
-    if not dashboard or not dashboard.latest_metrics:
+    metrics = await current_metrics()
+    if metrics is None:
         return JSONResponse(content={})
-    dashboard.note_snapshot_read()
-    result: dict[str, list[dict[str, Any]] | None] = {}
-    for pipeline_name, pipeline in dashboard.latest_metrics.pipelines.items():
-        if not pipeline.queues_available:
-            result[pipeline_name] = None
-        elif pipeline.queues:
-            result[pipeline_name] = [q.model_dump(mode="json") for q in pipeline.queues]
-    return JSONResponse(content=result)
+    return JSONResponse(
+        content={
+            name: {
+                "down": pipeline.down,
+                "queues_available": pipeline.queues_available,
+                "queues": [q.model_dump(mode="json") for q in pipeline.queues] if pipeline.queues_available else None,
+            }
+            for name, pipeline in metrics.pipelines.items()
+        }
+    )
 
 
 @app.get("/api/queue-prefixes", dependencies=_SESSION_REQUIRED)
