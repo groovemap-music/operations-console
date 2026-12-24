@@ -1065,6 +1065,10 @@ class AdminExtractions extends AdminInteractions {
         const triggerBtn = document.getElementById(btnId);
         const spinner = document.getElementById('trigger-spinner');
         if (this.refuseWhileReadOnly()) return;
+        const sourceLabel = source === 'musicbrainz' ? 'MusicBrainz' : 'Discogs';
+        if (!confirm(`Trigger the ${sourceLabel} extraction?\n\nThis starts a new ${sourceLabel} extraction run now. The extractor downloads and processes the full ${sourceLabel} data, which can take a long time.`)) {
+            return;
+        }
 
         triggerBtn.dataset.busy = '1';
         triggerBtn.disabled = true;
