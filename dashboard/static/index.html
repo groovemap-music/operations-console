@@ -441,6 +441,10 @@
            grid wraps to the width instead of holding five fixed columns. */
         .sh-cards { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr)); }
         .sh-cards .stat-card { min-width: 0; overflow-wrap: anywhere; }
+        /* The User Activity summary rows hold real figures once catalog-api answers, so on a phone they wrap
+           onto another line instead of squeezing four cards past the card's edge. */
+        #user-summary-cards, #sync-activity-cards { flex-wrap: wrap; }
+        #user-summary-cards .stat-card, #sync-activity-cards .stat-card { min-width: 120px; }
         /* Every card header row and its control group wrap onto another line rather than push the
            page wider than a phone: the title keeps its line and the controls drop beneath it. */
         .card-head, .card-head-controls { flex-wrap: wrap; gap: 8px 12px; }

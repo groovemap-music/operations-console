@@ -16,6 +16,8 @@ import json
 from hashlib import sha256
 from pathlib import Path
 
+import pytest
+
 from dashboard import admin_proxy, catalog_admin_contract
 
 
@@ -98,3 +100,53 @@ class TestPromotedContractOperations:
         body = ROUTES["operations"]["admin_extraction_trigger"]["request_body"]
         assert body["required"] == ["source"]
         assert list(catalog_admin_contract.ADMIN_EXTRACTION_TRIGGER_SOURCES) == body["properties"]["source"]["enum"]
+
+
+# Console routes the standalone fake catalog-api (tests/fake_catalog_api.py) does not serve yet.
+# This set may only shrink: a route the console starts calling must be served by the fake, or be
+# added here on purpose, so the fake cannot drift silently (the 404s behind gm-operations-console-svre).
+FAKE_DOES_NOT_SERVE = {
+    "ADMIN_DLQ_PURGE_PATH",
+    "ADMIN_EXTRACTION_ANALYSIS_COMPARE_PATH",
+    "ADMIN_EXTRACTION_ANALYSIS_GENERATE_AI_PROMPT_PATH",
+    "ADMIN_EXTRACTION_ANALYSIS_PARSING_ERRORS_PATH",
+    "ADMIN_EXTRACTION_ANALYSIS_PROMPT_CONTEXT_PATH",
+    "ADMIN_EXTRACTION_ANALYSIS_SKIPPED_PATH",
+    "ADMIN_EXTRACTION_ANALYSIS_SUMMARY_PATH",
+    "ADMIN_EXTRACTION_ANALYSIS_VERSIONS_PATH",
+    "ADMIN_EXTRACTION_ANALYSIS_VIOLATION_PATH",
+    "ADMIN_EXTRACTION_ANALYSIS_VIOLATIONS_PATH",
+    "ADMIN_EXTRACTION_PATH",
+    "ADMIN_EXTRACTION_TRIGGER_PATH",
+    "ADMIN_UNMAPPED_MEDIA_PATH",
+}
+
+
+class TestConsoleRoutesAgainstContractAndFake:
+    @staticmethod
+    def _called() -> dict[str, str]:
+        """Every promoted path the console's proxy sends upstream, by binding name."""
+        import re
+
+        source = "".join(p.read_text() for p in (ROOT / "dashboard").glob("*.py") if p.name != "catalog_admin_contract.py")
+        names = set(re.findall(r"catalog_admin_contract\.(ADMIN_[A-Z_]+_PATH)\b", source))
+        return {name: getattr(catalog_admin_contract, name) for name in names}
+
+    def test_every_called_route_is_promoted(self) -> None:
+        promoted = {op["path"] for op in ROUTES["operations"].values()}
+        assert self._called()
+        assert {name for name, path in self._called().items() if path not in promoted} == set()
+
+    def test_the_fake_serves_every_called_route_but_the_listed_gaps(self) -> None:
+        from tests.fake_catalog_api import FakeCatalogApi
+
+        served = {route.path for route in FakeCatalogApi().app.routes if hasattr(route, "path")}  # type: ignore[attr-defined]
+        unserved = {name for name, path in self._called().items() if path not in served}
+        assert unserved == FAKE_DOES_NOT_SERVE & set(self._called()), unserved ^ FAKE_DOES_NOT_SERVE
+
+    @pytest.mark.parametrize("name", ["ADMIN_USER_STATS_PATH", "ADMIN_SYNC_ACTIVITY_PATH", "ADMIN_STORAGE_PATH"])
+    def test_user_activity_and_storage_reads_are_served_by_the_fake(self, name: str) -> None:
+        from tests.fake_catalog_api import FakeCatalogApi
+
+        served = {route.path for route in FakeCatalogApi().app.routes if hasattr(route, "path")}  # type: ignore[attr-defined]
+        assert getattr(catalog_admin_contract, name) in served

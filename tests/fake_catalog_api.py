@@ -35,6 +35,34 @@ SHORT_LIVED_EMAIL = "short-lived@example.com"
 SHORT_LIVED_SECONDS = 6
 
 
+USER_STATS: dict[str, Any] = {
+    "total_users": 1280,
+    "active_7d": 214,
+    "active_30d": 611,
+    "oauth_rate": 72.5,
+    "daily_registrations": [
+        {"date": "2026-12-22", "new_users": 9, "oauth_users": 7},
+        {"date": "2026-12-23", "new_users": 12, "oauth_users": 8},
+    ],
+}
+SYNC_ACTIVITY: dict[str, Any] = {
+    "7d": {"syncs_per_day": 41.2, "avg_items_synced": 530, "failure_rate": 1.4},
+    "30d": {"syncs_per_day": 38.9, "avg_items_synced": 498, "failure_rate": 2.1},
+}
+STORAGE: dict[str, Any] = {
+    "neo4j": {
+        "status": "ok",
+        "nodes": [{"label": "Artist", "count": 1200}, {"label": "Release", "count": 5400}],
+        "relationships": [{"type": "BY", "count": 5400}, {"type": "IS", "count": 900}],
+    },
+    "postgresql": {
+        "status": "ok",
+        "total_size": "412 MB",
+        "tables": [{"name": "artists", "row_count": 1200, "size": "40 MB", "index_size": "9 MB"}],
+    },
+    "valkey": {"status": "ok", "memory_used": "12 MB", "memory_peak": "20 MB", "total_keys": 300, "keys_by_prefix": {"session:": 120}},
+}
+
 LEDGER_WORK = "00000000-0000-4000-8000-000000000101"
 LEDGER_OTHER_WORK = "00000000-0000-4000-8000-000000000102"
 LEDGER_EDITION = "00000000-0000-4000-8000-000000000001"
@@ -226,6 +254,8 @@ class FakeCatalogApi:
         self.audit_entries: list[dict[str, Any]] = []
         self.ledger = default_ledger()
         self.ledger_building = False
+        # When set, the user-statistics, sync-activity and storage reads answer this status instead of data.
+        self.stats_failure: int | None = None
         self.ledger_retry_after = 60
         # DLQ replay scenario: messages parked, and how the replay ends ("ok", "work-queue-missing", "partial").
         self.dlq_parked = 0
@@ -303,6 +333,33 @@ class FakeCatalogApi:
             if isinstance(record, JSONResponse):
                 return record
             return JSONResponse({"extractions": []})
+
+        def stats_read(request: Request, body: dict[str, Any]) -> JSONResponse:
+            record = self._live(request)
+            if isinstance(record, JSONResponse):
+                return record
+            if self.stats_failure is not None:
+                # A body the console must never show: only the status and the service name reach the page.
+                return JSONResponse({"detail": "internal upstream detail: do-not-show"}, status_code=self.stats_failure)
+            return JSONResponse(copy.deepcopy(body))
+
+        @app.get(catalog_admin_contract.ADMIN_USER_STATS_PATH)
+        async def user_stats(request: Request) -> JSONResponse:
+            return stats_read(request, USER_STATS)
+
+        @app.get(catalog_admin_contract.ADMIN_SYNC_ACTIVITY_PATH)
+        async def sync_activity(request: Request) -> JSONResponse:
+            return stats_read(request, SYNC_ACTIVITY)
+
+        @app.get(catalog_admin_contract.ADMIN_STORAGE_PATH)
+        async def storage(request: Request) -> JSONResponse:
+            return stats_read(request, STORAGE)
+
+        @app.post("/__fake__/stats-failure")
+        async def set_stats_failure(request: Request) -> JSONResponse:
+            status = (await request.json()).get("status")
+            self.stats_failure = int(status) if status else None
+            return JSONResponse({"status": self.stats_failure})
 
         @app.get(catalog_admin_contract.ADMIN_AUDIT_LOG_PATH)
         async def audit_log(request: Request) -> JSONResponse:
