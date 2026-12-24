@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -246,9 +247,13 @@ class TestRoute:
         assert vm.instant_times("acked") == [START, START, END, END]
 
     def test_a_running_run_is_read_up_to_now(self, client: TestClient, vm: FakeVictoriaMetrics) -> None:
-        response = client.get("/api/progress/discogs", params={"start": START_ISO})
+        # Started an hour ago, not at the fixed START: a run older than MAX_RUN is refused, so a fixed
+        # date would start failing once the calendar passed it.
+        started = datetime.now(UTC) - timedelta(hours=1)
+        response = client.get("/api/progress/discogs", params={"start": started.isoformat()})
         assert response.status_code == 200
-        assert response.json()["end"] > END_ISO
+        end = datetime.fromisoformat(response.json()["end"])
+        assert timedelta(minutes=59) < end - started < timedelta(minutes=61)
 
     def test_victoria_metrics_down_is_unavailable(self, client: TestClient, vm: FakeVictoriaMetrics) -> None:
         vm.status = 500
