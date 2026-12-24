@@ -35,6 +35,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.datastructures import MutableHeaders
 
+from dashboard import SERVICE_NAME, __version__
 from dashboard import telemetry as console_telemetry
 from dashboard.admin_proxy import configure as configure_admin_proxy
 from dashboard.admin_proxy import public_router as admin_public_router
@@ -953,7 +954,7 @@ def _configure_logging() -> None:
     global _logging_configured
     if _logging_configured:
         return
-    setup_logging("dashboard", log_file=Path("/logs/dashboard.log"))
+    setup_logging(SERVICE_NAME, log_file=Path("/logs/dashboard.log"))
     _logging_configured = True
 
 
@@ -966,7 +967,7 @@ dashboard: DashboardApp | None = None
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     """Manage application lifecycle."""
     _configure_logging()
-    setup_telemetry("dashboard")
+    setup_telemetry(SERVICE_NAME, service_version=__version__)
     console_telemetry.redact_outbound_urls()
     instrument_fastapi_app(_app)
     instrument_httpx()
@@ -1055,8 +1056,8 @@ app = ConsoleApp(
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
-    title="GrooveMap Dashboard",
-    version="0.1.0",
+    title="GrooveMap Operations Console",
+    version=__version__,
     license_info={"name": "GNU Affero General Public License v3 only", "identifier": "AGPL-3.0-only"},
     openapi_external_docs={"description": "Corresponding source for this console revision", "url": SOURCE_URL},
     default_response_class=JSONResponse,
@@ -1091,13 +1092,20 @@ async def health_check() -> JSONResponse:
     if dashboard is None:
         return JSONResponse(
             status_code=503,
-            content={"status": "unhealthy", "service": "dashboard", "timestamp": now.isoformat(), "error": "the collector is not running"},
+            content={
+                "status": "unhealthy",
+                "service": SERVICE_NAME,
+                "version": __version__,
+                "timestamp": now.isoformat(),
+                "error": "the collector is not running",
+            },
         )
     age = dashboard.last_cycle_age()
     healthy = age <= HEALTH_STALE_SECONDS
     content: dict[str, Any] = {
         "status": "healthy" if healthy else "unhealthy",
-        "service": "dashboard",
+        "service": SERVICE_NAME,
+        "version": __version__,
         "timestamp": now.isoformat(),
         "uptime_seconds": round(time.monotonic() - dashboard.started_at, 1),
         "last_cycle_at": dashboard.latest_metrics.timestamp.isoformat() if dashboard.latest_metrics else None,
