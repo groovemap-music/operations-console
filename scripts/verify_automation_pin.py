@@ -80,7 +80,8 @@ def collect_pins(workflows: Path) -> list[Pin]:
         raise PinError(f"no workflow files in {workflows}")
     pins: list[Pin] = []
     for path in files:
-        pins.extend(parse_workflow(path.name, path.read_text(encoding="utf-8")))
+        # Decode the raw bytes: text mode would turn a bare CR into LF before parse_workflow can reject it.
+        pins.extend(parse_workflow(path.name, path.read_bytes().decode("utf-8")))
     if not pins:
         raise PinError("no groovemap-music/automation pin found")
     return pins

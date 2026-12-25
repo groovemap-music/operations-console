@@ -69,6 +69,19 @@ def test_collect_requires_a_pin(tmp_path) -> None:
         vap.collect_pins(tmp_path)
 
 
+def test_collect_rejects_bare_cr_in_file(tmp_path) -> None:
+    # A bare CR must reach the parser as bytes: text-mode reading would turn it into LF and hide it.
+    (tmp_path / "ci.yml").write_bytes(f"steps:\n  - uses: {USES}@{SHA} # v0.1.0\rfoo\n".encode())
+    with pytest.raises(vap.PinError, match="bare carriage return"):
+        vap.collect_pins(tmp_path)
+
+
+def test_collect_rejects_invalid_utf8_in_file(tmp_path) -> None:
+    (tmp_path / "ci.yml").write_bytes(f"# \xff\n{GOOD}".encode("latin-1"))
+    with pytest.raises(UnicodeDecodeError):
+        vap.collect_pins(tmp_path)
+
+
 def test_pins_must_agree(tmp_path) -> None:
     (tmp_path / "a.yml").write_text(GOOD)
     (tmp_path / "b.yml").write_text(GOOD.replace(SHA, OTHER))
