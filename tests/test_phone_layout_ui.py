@@ -59,6 +59,32 @@ OVERVIEW_BOXES = """
 """
 
 
+# The two MusicBrainz consumer columns, read in one layout pass once both are drawn and shown. A pipeline
+# section stays hidden until the first live reading reports it, and the matrix text is in the page
+# before that, so the readiness test is on the rendered box, not on the text. Returns null (so the wait
+# goes on) until both boxes have a size; a consumer that never appears, or stays hidden, times out.
+MATRIX_CONSUMER_BOXES = """
+() => {
+  const rect = (id) => {
+    const el = document.getElementById(id);
+    if (!el || el.offsetParent === null) return null;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 ? { x: r.x, y: r.y + scrollY, width: r.width, height: r.height } : null;
+  };
+  const graphinator = rect('service-brainzgraphinator');
+  const tableinator = rect('service-brainztableinator');
+  return graphinator && tableinator ? { graphinator, tableinator } : null;
+}
+"""
+
+
+def matrix_consumer_boxes(page: Page) -> dict[str, dict[str, float]]:
+    """Both MusicBrainz consumer columns' boxes, from the same layout pass, once they are on screen."""
+    boxes = page.wait_for_function(MATRIX_CONSUMER_BOXES, timeout=10000).json_value()
+    assert isinstance(boxes, dict)
+    return boxes
+
+
 def overview_boxes(page: Page) -> dict[str, dict[str, float]]:
     """The Overview's datastore and event log boxes once the datastore statistics have loaded."""
     expect(page.locator("#neo4j-nodes")).not_to_have_text("—", timeout=10000)
@@ -165,7 +191,8 @@ class TestPhoneLayout:
         for pipeline in ("discogs", "musicbrainz"):
             expect(page.locator(f'[data-matrix="{pipeline}"]')).to_have_class(re.compile(r"\bmx-stacked\b"))
         expect(page.locator("#musicbrainz-brainzgraphinator-releases-cell .mx-cname")).to_have_text("Brainzgraphinator")
-        assert not overlaps(box(page, "#service-brainzgraphinator"), box(page, "#service-brainztableinator"))
+        boxes = matrix_consumer_boxes(page)
+        assert not overlaps(boxes["graphinator"], boxes["tableinator"])
         assert page.evaluate(LAYOUT_FAULTS) == {"overflow": 0, "broken": [], "spills": []}
 
         # A 390 px phone has room for both columns: the grid stays a grid.
