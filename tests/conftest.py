@@ -410,3 +410,25 @@ def dashboard_mock_psycopg_connect(dashboard_mock_psycopg_connection: MagicMock)
     resilient = create_autospec(AsyncResilientPostgreSQL, instance=True, spec_set=True)
     resilient.get_connection.return_value = dashboard_mock_psycopg_connection
     return resilient
+
+
+@pytest.fixture(autouse=True)
+def _websockets_carry_their_own_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Open test sockets the way a browser does: with an Origin that names the Host.
+
+    The console refuses a socket whose Origin is missing or foreign, so a bare
+    ``websocket_connect`` would be refused. A test that sets its own ``origin`` header keeps it,
+    and ``TestClient.bare_websocket_connect`` opens one with no Origin at all.
+    """
+    from starlette.testclient import TestClient
+
+    real = TestClient.websocket_connect
+
+    def connect(self: TestClient, url: str, *args: Any, headers: Any = None, **kwargs: Any) -> Any:
+        merged = dict(headers or {})
+        if not any(key.lower() == "origin" for key in merged):
+            merged["origin"] = "http://testserver"
+        return real(self, url, *args, headers=merged, **kwargs)
+
+    monkeypatch.setattr(TestClient, "bare_websocket_connect", real, raising=False)
+    monkeypatch.setattr(TestClient, "websocket_connect", connect)

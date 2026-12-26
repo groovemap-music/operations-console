@@ -102,3 +102,52 @@ describe('AdminDashboard.showToast overlap regression', () => {
         expect(toast.textContent).toBe('Second message');
     });
 });
+
+describe('AdminDashboard failure toasts', () => {
+    let app;
+    const toast = () => document.getElementById('toast');
+
+    beforeEach(() => {
+        vi.useFakeTimers();
+        setupAdminDOM();
+        localStorage.clear();
+        const AdminDashboard = loadAdminDashboardClass();
+        app = new AdminDashboard();
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it('leads with what failed and not just the upstream "Not Found" on a 404', () => {
+        app.showFailureToast('Purge of q.dlq', 'Not Found', 404);
+        expect(toast().firstChild.textContent).toBe('Purge of q.dlq failed');
+        expect(toast().querySelector('.toast-detail').textContent).toBe('not found');
+        expect(toast().title).toBe('Not Found');
+    });
+
+    it('names a resolver failure in plain words and keeps the raw text as the tooltip', () => {
+        const raw = '[Errno 8] nodename nor servname provided, or not known';
+        app.showFailureToast('Trigger of discogs extraction', raw, 502);
+        expect(toast().firstChild.textContent).toBe('Trigger of discogs extraction failed');
+        expect(toast().querySelector('.toast-detail').textContent).toBe('host name not found');
+        expect(toast().title).toBe(raw);
+    });
+
+    it('names a refused connection in plain words', () => {
+        app.showFailureToast('Purge of q.dlq', '[Errno 61] Connection refused', 502);
+        expect(toast().querySelector('.toast-detail').textContent).toBe('connection refused');
+        expect(toast().title).toBe('[Errno 61] Connection refused');
+    });
+
+    it('names a timeout in plain words, and a missing body by its status', () => {
+        expect(app.explainFailure('upstream timed out', 504).cause).toBe('timed out');
+        expect(app.explainFailure(undefined, 500)).toEqual({ cause: 'server answered 500', raw: '' });
+    });
+
+    it('a plain toast has no detail line or tooltip', () => {
+        app.showToast('Saved', 'success');
+        expect(toast().textContent).toBe('Saved');
+        expect(toast().title).toBe('');
+    });
+});

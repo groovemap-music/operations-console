@@ -14,6 +14,10 @@ const SESSION_REFUSALS = new Set([401, 503]);
 // Every reconnect waits, so a refusal the session check cannot explain (catalog-api down while
 // the console's cache still vouches for the session) never turns into a tight loop.
 const RECONNECT_BASE_MS = 5000;
+// The server publishes a reading every two seconds whatever its sources do. Five missed readings
+// and the board is stale: it says so instead of showing the last figures as live.
+const READING_STALE_SECONDS = 10;
+const READING_AGE_TICK_MS = 1000;
 const RECONNECT_MAX_MS = 60000;
 
 // Operator actions shown in the System Event Log, read from the audit log every minute.
@@ -230,10 +234,14 @@ const Attention = (() => {
         }));
     }
 
+    // A datastore that has stopped answering says for how long; its figures are the last it gave.
     function datastoreItems(databases) {
         return (databases || []).filter(db => db.status !== DATASTORE_OK).map(db => ({
             id: `datastore:${String(db.name).toLowerCase()}`, severity: 'crit', kind: 'datastore-unavailable',
-            text: `${db.name} is unavailable`, target: { type: 'tab', tab: TAB_STORAGE },
+            text: db.no_answer_seconds != null
+                ? `${db.name}: no answer for ${QueueHealth.formatDuration(db.no_answer_seconds)}`
+                : `${db.name} is unavailable`,
+            target: { type: 'tab', tab: TAB_STORAGE },
         }));
     }
 
@@ -263,7 +271,14 @@ const Attention = (() => {
         return { key: 'operational', label: 'Operational' };
     }
 
-    return { ALERT_POLL_MS, SERVICE_OK, DATASTORE_OK, derive, overall };
+    // How many items (viewport boxes) end below a scrolled list's visible bottom: the ones a capped
+    // list cuts off. A box with no height is not laid out (a hidden list, or no layout at all).
+    function countPast(list, boxes) {
+        if (!(list.height > 0)) return 0;
+        return boxes.filter(box => box.height > 0 && box.bottom > list.bottom + 1).length;
+    }
+
+    return { ALERT_POLL_MS, SERVICE_OK, DATASTORE_OK, derive, overall, countPast };
 })();
 
 // ─── Deep links: from the console into Grafana and traces ─────────────────────
@@ -558,10 +573,25 @@ const TopologyFlow = (() => {
 // self-labelled cell layout (the matrix CSS in index.html holds the same breakpoint).
 const MATRIX_STACKED_MAX_WIDTH = 479;
 const MATRIX_STACKED_MIN_CONSUMERS = 3;
+// Below this width even two consumer columns are narrower than the longest consumer name
+// ("Brainzgraphinator" needs about 110 px with its padding; at 320 px a column gets 92), so
+// any pipeline with two or more consumers stacks.
+const MATRIX_TINY_MAX_WIDTH = 359;
+const MATRIX_TINY_STACKED_MIN_CONSUMERS = 2;
 
-// A 390 px grid of more than two consumer columns breaks names mid-word, so on a narrow viewport
-// each entity becomes a two-column block of cells that carry their consumer's name.
-function matrixLayout(consumerCount, narrow) {
+// The attention bar starts as its one-line summary on a phone held either way up: no wider than the
+// console's 640 px phone breakpoint (Tailwind's `sm`, which the phone rules in index.html use), or
+// no taller than the matrix's 479 px phone breakpoint, as a phone on its side is. Seventeen items
+// open would fill that first screen on every tab. Anything bigger opens the bar, as it always has.
+const ATTENTION_COMPACT_QUERY = `(max-width: 640px), (max-height: ${MATRIX_STACKED_MAX_WIDTH}px)`;
+// The operator's own Show/Hide choice ('collapsed' | 'expanded'), kept for the browser session.
+const ATTENTION_CHOICE_KEY = 'console_attention_choice';
+
+// A 390 px grid of more than two consumer columns breaks names mid-word, and so does a 320 px
+// grid of two, so on a narrow viewport each entity becomes a two-column block of cells that
+// carry their consumer's name.
+function matrixLayout(consumerCount, narrow, tiny = false) {
+    if (tiny && consumerCount >= MATRIX_TINY_STACKED_MIN_CONSUMERS) return 'stacked';
     return narrow && consumerCount >= MATRIX_STACKED_MIN_CONSUMERS ? 'stacked' : 'grid';
 }
 
@@ -576,6 +606,16 @@ class Dashboard {
         this.connecting = false;
         this.reconnectTimer = null;
         this.reconnectDelay = RECONNECT_BASE_MS;
+        // The age of the reading on the board: when it arrived (browser clock, so server clock skew
+        // cannot hide a stale board), when this session started watching, and whether it is stale.
+        this.readingAt = null;
+        this.watchingSince = null;
+        this.stale = false;
+        this.ageTimer = null;
+        // The Live feed badge: the socket's state and when its last message arrived (any type).
+        this.feedState = 'connecting';
+        this.feedConnectedAt = null;
+        this.lastMessageAt = null;
         // The System Event Log, newest first: events the server detected and streamed (`server`),
         // recent operator actions from the audit log (`audit`), and dead-letter queue health changes
         // the matrix derives in this browser (`local`). Connect and disconnect are the connection indicator's
@@ -604,13 +644,16 @@ class Dashboard {
         this.topologyReturnFocus = null;
 
         // The attention bar: the latest reading, the Grafana alerts the console last served (null
-        // until asked), and which items the operator has already seen, so a new one re-opens a
-        // list they collapsed.
+        // until asked), which items the operator has already seen (on a desktop a new one re-opens a
+        // list they collapsed; on a phone it is only announced), their own Show/Hide choice this
+        // session (null: the viewport's default), and whether "N more" lifted the list's cap.
         this.lastReading = null;
         this.alerts = null;
         this.alertTimer = null;
         this.attentionSeen = new Set();
-        this.attentionCollapsed = false;
+        this.attentionItems = [];
+        this.attentionChoice = this._loadAttentionChoice();
+        this.attentionShowAll = false;
 
         // Deep links: the Grafana and traces base URLs the console serves (null until asked, and
         // null for a base that is unset), and the specs behind every link container on the page.
@@ -630,6 +673,10 @@ class Dashboard {
 
         this.narrowViewport = window.matchMedia?.(`(max-width: ${MATRIX_STACKED_MAX_WIDTH}px)`);
         this.narrowViewport?.addEventListener?.('change', () => this._applyMatrixLayout());
+        this.tinyViewport = window.matchMedia?.(`(max-width: ${MATRIX_TINY_MAX_WIDTH}px)`);
+        this.tinyViewport?.addEventListener?.('change', () => this._applyMatrixLayout());
+        this.compactViewport = window.matchMedia?.(ATTENTION_COMPACT_QUERY);
+        this.compactViewport?.addEventListener?.('change', () => this._renderAttention(this.attentionItems));
 
         // The topology drill-down exists only on a wide viewport; narrowing the window closes it.
         this.wideViewport = window.matchMedia?.(`(min-width: ${TopologyFlow.MIN_WIDTH}px)`);
@@ -647,10 +694,11 @@ class Dashboard {
         document.addEventListener('click', (event) => {
             if (event.target.closest?.('.range-btn')) setTimeout(() => this._refreshLinks(), 0);
         });
-        document.getElementById('attention-toggle')?.addEventListener('click', () => {
-            this.attentionCollapsed = !this.attentionCollapsed;
-            this.updateAttention();
-        });
+        document.getElementById('attention-toggle')?.addEventListener('click', () => this.toggleAttention());
+        document.getElementById('attention-more')?.addEventListener('click', () => this.toggleAttentionAll());
+        // "N more" counts what is past the list's cap, so it follows the list's scroll and the window's size.
+        document.getElementById('attention-list')?.addEventListener('scroll', () => this._updateAttentionMore(), { passive: true });
+        window.addEventListener('resize', () => this._updateAttentionMore());
         document.querySelectorAll('[data-overview-view]').forEach(button => {
             button.addEventListener('click', () => this.showOverviewView(button.dataset.overviewView));
         });
@@ -669,6 +717,7 @@ class Dashboard {
             return;
         }
         this.reconnectDelay = RECONNECT_BASE_MS;
+        this.startAgeTicker();
         this.initialLoad = this.fetchInitialData();
         this.initializeWebSocket();
         this.startAlertPolling();
@@ -689,6 +738,7 @@ class Dashboard {
         this.stopAlertPolling();
         this.stopAuditPolling();
         this.stopProgressPolling();
+        this.stopAgeTicker();
         this.runs = {};
         this.runProgress = {};
         document.getElementById('run-progress')?.replaceChildren();
@@ -697,10 +747,18 @@ class Dashboard {
         this.lastServerEventId = 0;
         this.renderActivityLog();
         this.lastReading = null;
+        this.readingAt = null;
+        this.watchingSince = null;
+        this.stale = false;
+        this.renderReadingAge(0);
+        this.announceReading();
         this.alerts = null;
         this.attentionSeen = new Set();
-        this.attentionCollapsed = false;
+        this._setAttentionChoice(null);
+        this.attentionShowAll = false;
         this.updateAttention();
+        const announce = document.getElementById('attention-announce');
+        if (announce) announce.textContent = '';
         document.getElementById('pipelines')?.replaceChildren();
         this.reconnectDelay = RECONNECT_BASE_MS;
         if (this.reconnectTimer) {
@@ -782,6 +840,8 @@ class Dashboard {
             // Only a socket that delivers data resets the backoff: a refused socket opens too,
             // and is closed straight after.
             this.reconnectDelay = RECONNECT_BASE_MS;
+            this.lastMessageAt = Date.now();
+            this.renderFeedStatus();
             try {
                 this.handleMessage(JSON.parse(event.data));
             } catch {
@@ -828,25 +888,59 @@ class Dashboard {
 
     // ─── Status indicators ────────────────────────────────────────────────────
 
+    // The Live feed badge describes the browser's socket and nothing else: platform health is on
+    // the cards. It shows when the last message arrived, and turns amber and says "stale" when none
+    // has within READING_STALE_SECONDS (the server publishes a reading every two seconds).
     updateConnectionStatus(status) {
+        if (status === 'connected') {
+            this.feedConnectedAt = Date.now();
+            this.lastMessageAt = null;
+            this.feedState = 'connected';
+        } else {
+            this.feedState = 'disconnected';
+        }
+        this.renderFeedStatus();
+    }
+
+    // 'fresh', 'stale' or 'never' (connected, nothing received yet and not yet overdue), or
+    // 'disconnected'. A connected feed with no message is judged from when it connected.
+    feedHealth(now = Date.now()) {
+        if (this.feedState !== 'connected') return 'disconnected';
+        const since = this.lastMessageAt ?? this.feedConnectedAt;
+        const overdue = since != null && (now - since) / 1000 >= READING_STALE_SECONDS;
+        if (overdue) return 'stale';
+        return this.lastMessageAt == null ? 'never' : 'fresh';
+    }
+
+    renderFeedStatus(now = Date.now()) {
         const indicator = document.querySelector('.status-indicator');
         const text = document.querySelector('.status-text');
-
-        if (status === 'connected') {
-            // NOTE: 'connected' class is kept for Playwright test detection
-            if (indicator) indicator.className = 'status-indicator connected w-2 h-2 rounded-full bg-st-ok animate-pulse';
-            if (text) {
-                text.textContent = 'Connected';
-                text.className = 'status-text text-[10px] st-ok font-bold uppercase tracking-widest';
-            }
-        } else {
-            // NOTE: 'disconnected' class is kept for Playwright test detection
-            if (indicator) indicator.className = 'status-indicator disconnected w-2 h-2 rounded-full bg-st-err';
-            if (text) {
-                text.textContent = 'Disconnected';
-                text.className = 'status-text text-[10px] st-err font-bold uppercase tracking-widest';
-            }
+        const age = document.querySelector('.feed-age');
+        const health = this.feedHealth(now);
+        const tone = health === 'disconnected' ? 'err' : health === 'stale' ? 'warn' : 'ok';
+        // NOTE: 'connected' / 'disconnected' classes are kept for Playwright test detection
+        const socketClass = health === 'disconnected' ? 'disconnected' : 'connected';
+        if (indicator) {
+            const pulse = health === 'fresh' || health === 'never' ? ' animate-pulse' : '';
+            indicator.className = `status-indicator ${socketClass} w-2 h-2 rounded-full bg-st-${tone}${pulse}`;
         }
+        if (text) {
+            text.textContent = 'Live feed';
+            text.className = `status-text text-[10px] st-${tone} font-bold uppercase tracking-widest`;
+            text.dataset.feed = health;
+        }
+        if (!age) return;
+        let label = '';
+        if (health === 'disconnected') label = 'disconnected';
+        else if (this.lastMessageAt == null) label = health === 'stale' ? 'stale · no message yet' : 'no message yet';
+        else {
+            const ago = QueueHealth.formatDuration(Math.max(0, (now - this.lastMessageAt) / 1000));
+            label = health === 'stale' ? `stale · ${ago} ago` : `${ago} ago`;
+        }
+        age.textContent = label;
+        age.dataset.feed = health;
+        age.title = this.lastMessageAt == null ? 'No message has arrived on this connection'
+            : `Last message at ${new Date(this.lastMessageAt).toLocaleString()}`;
     }
 
     // The header's operational status, from the attention items and the services reported.
@@ -861,6 +955,7 @@ class Dashboard {
             offline: ['bg-st-err', 'st-err'],
             unknown: ['bg-st-warn animate-pulse', 'st-warn'],
             connecting: ['bg-st-warn animate-pulse', 'st-warn'],
+            stale: ['bg-st-warn', 'st-warn'],
         };
         const [dotClasses, textClass] = looks[status.key];
         dot.className = `w-3 h-3 rounded-full ${dotClasses}`;
@@ -900,12 +995,84 @@ class Dashboard {
         const items = Attention.derive(inputs);
         const services = inputs.pipelines.flatMap(p => p.services);
         const reported = inputs.pipelines.length > 0 || inputs.databases.length > 0;
-        this.updateOverallStatus(this.lastReading === null ? { key: 'connecting', label: 'Connecting' } : Attention.overall({ reported, items, services }));
+        let status;
+        if (this.stale) status = { key: 'stale', label: this.lastReading ? 'Stale' : 'No reading' };
+        else if (this.lastReading === null) status = { key: 'connecting', label: 'Connecting' };
+        else status = Attention.overall({ reported, items, services });
+        this.updateOverallStatus(status);
 
-        if (items.some(item => !this.attentionSeen.has(item.id))) this.attentionCollapsed = false;
+        const fresh = items.filter(item => !this.attentionSeen.has(item.id));
+        // A desktop re-opens a list the operator hid when something new needs them. A phone keeps
+        // their choice, or its collapsed default, and says so instead: re-opening would push every
+        // tab a screen down each time an item appears.
+        if (fresh.length && !this._attentionCompact() && this.attentionChoice === 'collapsed') this._setAttentionChoice(null);
         this.attentionSeen = new Set(items.map(item => item.id));
         this.attentionItems = items;
         this._renderAttention(items);
+        if (fresh.length) this._announceAttention(fresh, items);
+    }
+
+    // A phone-sized viewport, where the bar starts as its summary.
+    _attentionCompact() {
+        return this.compactViewport ? this.compactViewport.matches : false;
+    }
+
+    // The operator's choice this session, otherwise the viewport's default: collapsed on a phone.
+    _isAttentionCollapsed() {
+        return this.attentionChoice ? this.attentionChoice === 'collapsed' : this._attentionCompact();
+    }
+
+    toggleAttention() {
+        this._setAttentionChoice(this._isAttentionCollapsed() ? 'expanded' : 'collapsed');
+        if (this._isAttentionCollapsed()) this.attentionShowAll = false;
+        this.updateAttention();
+    }
+
+    // "N more" lifts the list's height cap so every item shows; "Show fewer" puts it back.
+    toggleAttentionAll() {
+        this.attentionShowAll = !this.attentionShowAll;
+        this._renderAttention(this.attentionItems);
+    }
+
+    _loadAttentionChoice() {
+        try {
+            const choice = window.sessionStorage?.getItem(ATTENTION_CHOICE_KEY);
+            return choice === 'collapsed' || choice === 'expanded' ? choice : null;
+        } catch {
+            return null;  // Storage refused (private mode): the choice lasts as long as the page.
+        }
+    }
+
+    _setAttentionChoice(choice) {
+        this.attentionChoice = choice;
+        try {
+            if (choice) window.sessionStorage?.setItem(ATTENTION_CHOICE_KEY, choice);
+            else window.sessionStorage?.removeItem(ATTENTION_CHOICE_KEY);
+        } catch {
+            // As above: kept in memory only.
+        }
+    }
+
+    // "17 items need attention · 3 critical" and " · 14 warning".
+    _attentionSummaryParts(items) {
+        if (!items.length) return ['Nothing needs attention', ''];
+        const crit = items.filter(item => item.severity === 'crit').length;
+        return [`${items.length} ${items.length === 1 ? 'item needs' : 'items need'} attention · ${crit} critical`, ` · ${items.length - crit} warning`];
+    }
+
+    _attentionSummary(items) {
+        return this._attentionSummaryParts(items).join('');
+    }
+
+    // Polite, and outside the bar so it is heard while the list is collapsed: what is new, then the count.
+    _announceAttention(fresh, items) {
+        const el = document.getElementById('attention-announce');
+        if (!el) return;
+        const summary = this._attentionSummary(items);
+        let lead = '';
+        if (fresh.length === 1 && items.length > 1) lead = `New ${fresh[0].severity === 'crit' ? 'critical' : 'warning'}: ${fresh[0].text}. `;
+        else if (fresh.length < items.length) lead = `${fresh.length} new items. `;
+        el.textContent = `${lead}${summary}`;
     }
 
     _renderAttention(items) {
@@ -914,20 +1081,20 @@ class Dashboard {
         const note = this.alerts?.configured && !this.alerts.available ? (this.alerts.note || 'Grafana alerts unavailable') : '';
         bar.hidden = items.length === 0 && !note;
         bar.dataset.count = String(items.length);
-        const crit = items.filter(item => item.severity === 'crit').length;
-        const warn = items.length - crit;
+        const collapsed = this._isAttentionCollapsed();
+        if (collapsed || items.length === 0) this.attentionShowAll = false;
 
+        // Set only when it changes, and split so a phone can drop the warning count to keep one line.
         const summary = document.getElementById('attention-summary');
-        if (summary) {
-            summary.textContent = items.length
-                ? `${items.length} ${items.length === 1 ? 'item needs' : 'items need'} attention · ${crit} critical · ${warn} warning`
-                : 'Nothing needs attention';
+        if (summary && summary.textContent !== this._attentionSummary(items)) {
+            const [lead, warn] = this._attentionSummaryParts(items);
+            summary.replaceChildren(lead, ...(warn ? [this._el('span', { cls: 'attention-summary-warn', text: warn })] : []));
         }
         const toggle = document.getElementById('attention-toggle');
         if (toggle) {
             toggle.hidden = items.length === 0;
-            toggle.setAttribute('aria-expanded', String(!this.attentionCollapsed));
-            toggle.textContent = this.attentionCollapsed ? 'Show' : 'Hide';
+            toggle.setAttribute('aria-expanded', String(!collapsed));
+            toggle.textContent = collapsed ? 'Show' : 'Hide';
         }
         const noteEl = document.getElementById('attention-note');
         if (noteEl) {
@@ -936,8 +1103,34 @@ class Dashboard {
         }
         const list = document.getElementById('attention-list');
         if (!list) return;
-        list.hidden = this.attentionCollapsed || items.length === 0;
+        list.hidden = collapsed || items.length === 0;
+        list.toggleAttribute('data-show-all', this.attentionShowAll);
         list.replaceChildren(...items.map(item => this._renderAttentionItem(item)));
+        this._updateAttentionMore();
+    }
+
+    // Under a capped list, how many items are past its visible bottom ("9 more"); under a lifted
+    // cap, the way back ("Show fewer"). Nothing when every item shows.
+    _updateAttentionMore() {
+        const more = document.getElementById('attention-more');
+        const list = document.getElementById('attention-list');
+        if (!more || !list) return;
+        if (list.hidden) {
+            more.hidden = true;
+            return;
+        }
+        if (this.attentionShowAll) {
+            more.hidden = false;
+            more.textContent = 'Show fewer';
+            more.removeAttribute('aria-label');
+            more.setAttribute('aria-expanded', 'true');
+            return;
+        }
+        const below = Attention.countPast(list.getBoundingClientRect(), [...list.children].map(li => li.getBoundingClientRect()));
+        more.hidden = below === 0;
+        more.textContent = `${below} more`;
+        more.setAttribute('aria-label', `${below} more: show all ${list.children.length} items`);
+        more.setAttribute('aria-expanded', 'false');
     }
 
     _renderAttentionItem(item) {
@@ -1147,7 +1340,75 @@ class Dashboard {
         this.updateLastUpdated(data.timestamp);
 
         this.lastReading = data;
+        this.readingAt = Date.now();
+        this.stale = false;
+        this.renderReadingAge(0);
         this.updateAttention();
+        this.announceReading();
+    }
+
+    // Hand the reading the board shows, and whether it is still live, to the rest of the console:
+    // admin.js's DLQ Management tab shows each dead-letter queue's depth from it. Sent on every
+    // reading, when the board turns stale or live again, and with no reading on sign-out.
+    announceReading() {
+        document.dispatchEvent(new CustomEvent('console:reading', { detail: { reading: this.lastReading, stale: this.stale } }));
+    }
+
+    // ─── Reading age: the board says how old its figures are, and when they stop being live ─────
+
+    startAgeTicker() {
+        this.stopAgeTicker();
+        this.watchingSince = Date.now();
+        this.ageTimer = setInterval(() => this.tickReadingAge(), READING_AGE_TICK_MS);
+    }
+
+    stopAgeTicker() {
+        if (this.ageTimer) clearInterval(this.ageTimer);
+        this.ageTimer = null;
+    }
+
+    // Seconds since the board's reading arrived, or since watching began when none has yet.
+    readingAge(now = Date.now()) {
+        const since = this.readingAt ?? this.watchingSince;
+        return since == null ? 0 : Math.max(0, (now - since) / 1000);
+    }
+
+    tickReadingAge(now = Date.now()) {
+        const age = this.readingAge(now);
+        const stale = age >= READING_STALE_SECONDS;
+        const changed = stale !== this.stale;
+        this.stale = stale;
+        this.renderReadingAge(age);
+        this.renderFeedStatus(now);
+        if (changed) {
+            this.updateAttention();
+            this.announceReading();
+        }
+    }
+
+    // The age beside the header status, and the Overview's stale state: dimmed figures under a
+    // banner that says how long nothing has arrived and which reading is still shown.
+    renderReadingAge(age) {
+        const ageText = QueueHealth.formatDuration(age);
+        const label = document.getElementById('reading-age');
+        if (label) {
+            if (this.stale) label.textContent = this.lastReading ? `no new reading for ${ageText}` : `no reading for ${ageText}`;
+            else label.textContent = this.lastReading ? `updated ${ageText} ago` : '';
+            label.dataset.stale = String(this.stale);
+        }
+        const board = document.getElementById('tab-overview');
+        if (board) board.dataset.stale = String(this.stale);
+        const banner = document.getElementById('stale-banner');
+        if (banner) {
+            banner.hidden = !this.stale;
+            if (!this.stale) banner.textContent = '';
+            else if (this.lastReading) {
+                const shown = this.lastReading.timestamp ? new Date(this.lastReading.timestamp).toLocaleTimeString() : 'earlier';
+                banner.textContent = `No new reading for ${ageText}. The figures below are the reading from ${shown}, not live.`;
+            } else {
+                banner.textContent = `No reading has arrived for ${ageText}.`;
+            }
+        }
     }
 
     // ─── Service cards ────────────────────────────────────────────────────────
@@ -1373,11 +1634,13 @@ class Dashboard {
         return this._el('section', { id: `pipeline-${pipeline.id}`, cls: 'mx-pipeline hidden' }, head, headline, grid);
     }
 
-    // Stacked below the phone breakpoint when a pipeline has more than two consumers.
+    // Stacked below the phone breakpoint when a pipeline has more than two consumers, and below
+    // the smallest-phone breakpoint when it has two.
     _applyMatrixLayout() {
         const narrow = this.narrowViewport ? this.narrowViewport.matches : window.innerWidth <= MATRIX_STACKED_MAX_WIDTH;
+        const tiny = this.tinyViewport ? this.tinyViewport.matches : window.innerWidth <= MATRIX_TINY_MAX_WIDTH;
         document.querySelectorAll('[data-matrix]').forEach(grid => {
-            grid.classList.toggle('mx-stacked', matrixLayout(Number(grid.dataset.consumers), narrow) === 'stacked');
+            grid.classList.toggle('mx-stacked', matrixLayout(Number(grid.dataset.consumers), narrow, tiny) === 'stacked');
         });
     }
 
@@ -1429,7 +1692,7 @@ class Dashboard {
                 return this._el('li', { id: `platform-${service.name}`, cls: 'ph-row', attrs: { 'data-state': service.state || service.status, 'data-status': service.status, 'data-mode': service.mode || 'local', 'data-service': service.name } },
                     this._el('span', { cls: 'ph-name', text: service.name }),
                     this._el('span', { cls: `ph-badge ${tone}`, text: label }),
-                    this._el('span', { cls: 'ph-detail', text: detail }));
+                    this._el('span', { cls: 'ph-detail', text: detail, attrs: service.error_detail ? { title: service.error_detail } : {} }));
             });
             list.replaceChildren(...rows);
         }
@@ -2211,6 +2474,17 @@ class Dashboard {
 
     // ─── Database cards ───────────────────────────────────────────────────────
 
+    _datastoreBadge(badge, db) {
+        if (!badge) return;
+        const healthy = db.status === 'healthy';
+        badge.textContent = healthy ? 'Healthy'
+            : db.no_answer_seconds != null ? `No answer ${QueueHealth.formatDuration(db.no_answer_seconds)}` : 'Unavailable';
+        badge.className = `text-[10px] font-bold uppercase ${healthy ? 'st-ok' : 'st-err'}`;
+        if (db.no_answer_seconds != null && db.answered_at) badge.title = `Figures from ${new Date(db.answered_at).toLocaleTimeString()}`;
+        else if (!healthy && db.error) badge.title = db.error;
+        else badge.removeAttribute('title');
+    }
+
     updateDatabases(databases) {
         databases.forEach(db => {
             const key = db.name.toLowerCase();
@@ -2220,13 +2494,11 @@ class Dashboard {
                 const nodesEl = document.getElementById('neo4j-nodes');
                 const relsEl  = document.getElementById('neo4j-relationships');
 
-                if (badge) {
-                    badge.textContent = db.status === 'healthy' ? 'Healthy' : 'Unavailable';
-                    badge.className = `text-[10px] font-bold uppercase ${db.status === 'healthy' ? 'st-ok' : 'st-err'}`;
-                }
+                this._datastoreBadge(badge, db);
 
                 if (nodesEl && relsEl) {
-                    if (db.size && db.status === 'healthy') {
+                    // A datastore that stopped answering keeps the figures it last gave; the badge says so.
+                    if (db.size) {
                         // Backend formats as "X nodes, Y relationships"
                         const m = db.size.match(/^([\d,]+)\s+nodes?,\s+([\d,]+)\s+relationships?/i);
                         if (m) {
@@ -2237,7 +2509,8 @@ class Dashboard {
                             relsEl.textContent  = '—';
                         }
                     } else {
-                        nodesEl.textContent = db.error ? 'Error' : '—';
+                        // Not measured: the badge says why, so the figure is "—", never a word in a number's place.
+                        nodesEl.textContent = '—';
                         relsEl.textContent  = '—';
                     }
                 }
@@ -2247,10 +2520,7 @@ class Dashboard {
                 const connEl = document.getElementById('postgresql-connections');
                 const sizeEl = document.getElementById('postgresql-size');
 
-                if (badge) {
-                    badge.textContent = db.status === 'healthy' ? 'Healthy' : 'Unavailable';
-                    badge.className = `text-[10px] font-bold uppercase ${db.status === 'healthy' ? 'st-ok' : 'st-err'}`;
-                }
+                this._datastoreBadge(badge, db);
                 if (connEl) connEl.textContent = db.connection_count != null ? db.connection_count.toString() : '—';
                 if (sizeEl) sizeEl.textContent = db.size || '—';
             }

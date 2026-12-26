@@ -1,9 +1,12 @@
-"""Browser coverage for the DLQ Management tab's Replay button.
+"""Browser coverage for the DLQ Management tab: each queue's depth, and its Replay button.
 
 Replay sits beside Purge for each dead-letter queue. The console asks the operator to confirm, posts
 to its own ``/admin/api/dlq/replay/{queue}`` proxy, and reports catalog-api's answer: how many messages
 moved and how many remain, or why nothing (409) or only part (502) moved. It runs against the standalone
 fake catalog-api, never a real deployment.
+
+Each row also shows its queue's depth from the live reading the Overview draws, both confirms carry
+that count, and both buttons are disabled while a live reading says the queue is empty.
 """
 # mypy: disable-error-code="no-untyped-def"
 
@@ -11,7 +14,7 @@ import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
-from tests.e2e_console import CATALOG_URL, fake_catalog, sign_in
+from tests.e2e_console import CATALOG_URL, fake_catalog, freeze_live_feed, sign_in
 
 
 def open_dlq_tab(page: Page) -> None:
@@ -31,6 +34,41 @@ def replay_first_queue(page: Page, *, accept: bool = True) -> str:
 
     page.once("dialog", on_dialog)
     page.locator("#dlq-list button", has_text="Replay").first.click()
+    return seen[0] if seen else ""
+
+
+# One reading over the frozen live feed: Discogs reports two of its DLQs, one holding 12 messages and
+# one empty; MusicBrainz's broker scrape failed.
+DLQ_READING = """
+() => window.dashboard.updateDashboard({
+  timestamp: new Date().toISOString(),
+  databases: [],
+  pipelines: {
+    discogs: { services: [], queues_available: true, queues: [
+      { name: 'groovemap-discogs-graphinator-artists.dlq', messages: 12, messages_ready: 12, messages_unacknowledged: 0, consumers: 0, message_rate: 0, ack_rate: 0 },
+      { name: 'groovemap-discogs-graphinator-labels.dlq', messages: 0, messages_ready: 0, messages_unacknowledged: 0, consumers: 0, message_rate: 0, ack_rate: 0 },
+    ] },
+    musicbrainz: { services: [], queues: [], queues_available: false },
+  },
+})
+"""
+
+
+def dlq_row(page: Page, queue: str):
+    return page.locator(f'#dlq-list [data-dlq-queue="{queue}"]')
+
+
+def declined_confirm_text(page: Page, button) -> str:
+    """Click ``button``, decline its confirm, and return the confirm's text."""
+    seen: list[str] = []
+
+    def on_dialog(dialog) -> None:
+        seen.append(dialog.message)
+        dialog.dismiss()
+
+    page.once("dialog", on_dialog)
+    button.click()
+    page.wait_for_timeout(200)
     return seen[0] if seen else ""
 
 
@@ -97,3 +135,33 @@ class TestDlqReplayButton:
         expect(page.locator("#toast")).to_contain_text("2 message(s) moved")
         expect(page.locator("#toast")).to_contain_text("stay parked")
         assert replays()["parked"] == 3
+
+
+@pytest.mark.e2e
+@pytest.mark.usefixtures("test_server")
+class TestDlqDepth:
+    def test_rows_show_the_live_depth_and_an_empty_queue_cannot_be_acted_on(self, page: Page) -> None:
+        open_dlq_tab(page)
+        freeze_live_feed(page)
+        page.evaluate(DLQ_READING)
+        artists = dlq_row(page, "groovemap-discogs-graphinator-artists.dlq")
+        labels = dlq_row(page, "groovemap-discogs-graphinator-labels.dlq")
+        expect(artists.locator("[data-dlq-depth]")).to_have_text("12 messages")
+        expect(labels.locator("[data-dlq-depth]")).to_have_text("0 messages")
+        expect(dlq_row(page, "groovemap-musicbrainz-brainzgraphinator-artists.dlq").locator("[data-dlq-depth]")).to_have_text("unavailable")
+        expect(labels.locator('[data-dlq-action="purge"]')).to_be_disabled()
+        expect(labels.locator('[data-dlq-action="replay"]')).to_be_disabled()
+        expect(artists.locator('[data-dlq-action="purge"]')).to_be_enabled()
+        expect(artists.locator('[data-dlq-action="replay"]')).to_be_enabled()
+
+    def test_both_confirms_say_how_many_messages(self, page: Page) -> None:
+        fake_catalog("dlq", {"parked": 12, "mode": "ok"})
+        open_dlq_tab(page)
+        freeze_live_feed(page)
+        page.evaluate(DLQ_READING)
+        artists = dlq_row(page, "groovemap-discogs-graphinator-artists.dlq")
+        expect(artists.locator("[data-dlq-depth]")).to_have_text("12 messages")
+        for action in ("purge", "replay"):
+            text = declined_confirm_text(page, artists.locator(f'[data-dlq-action="{action}"]'))
+            assert "It held 12 messages at the last reading" in text, (action, text)
+        assert replays() == {"calls": [], "parked": 12}

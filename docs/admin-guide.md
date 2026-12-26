@@ -2,7 +2,7 @@
 
 This guide is for the operators of a running GrooveMap stack. It explains how to sign in to the
 operations console, read its live views, and use its admin actions: triggering extractions,
-purging dead-letter queues, and reviewing history and audit records. For deployment settings see
+replaying and purging dead-letter queues, and reviewing history and audit records. For deployment settings see
 [configuration](configuration.md); for how the console is built see [architecture](architecture.md).
 
 ## Quick start
@@ -13,11 +13,16 @@ purging dead-letter queues, and reviewing history and audit records. For deploym
 
 ## The tabs
 
+When the tabs are wider than the window, the tab bar scrolls sideways. An arrow over a fade marks
+each edge that has more tabs past it; click it to scroll that way. With the keyboard, Tab moves
+focus to the selected tab, the left and right arrow keys move to the next tab and open it, and Home
+and End go to the first and the last tab.
+
 | Tab | Use it to |
 | --- | --- |
 | Overview | Watch queues, consumers, platform services, and run progress live. |
 | Extractions | Trigger a Discogs or MusicBrainz extraction and read the run history. |
-| DLQ Management | Inspect and purge dead-letter queues. |
+| DLQ Management | See how many messages each dead-letter queue holds, and replay or purge it. |
 | User Activity | See user and sync statistics from `catalog-api`. |
 | Storage | See storage measurements supplied by `catalog-api`, and datastore health. |
 | Queue Trends / System Health | Chart queue depth and service health over time. |
@@ -78,7 +83,7 @@ it asks `catalog-api` (`GET /api/admin/auth/session`) whether the bearer is live
 yes for at most 30 seconds. A 401 or 403 from `catalog-api` (missing, expired, revoked,
 password-changed, or non-admin token) is answered `401` with `"reason": "invalid"`; a
 `catalog-api` error or an unreachable `catalog-api` is answered `503` with
-`"reason": "unavailable"`.
+`"reason": "unavailable"`, unless the session is in its outage grace (below).
 
 An `invalid` answer for a bearer is reused for 10 seconds, so the same dead bearer is not
 re-checked on every request; an `unavailable` answer is never reused. Every check goes through
@@ -88,8 +93,8 @@ No client is ever locked out by address.
 
 The console returns to the login form, with the reason shown above it, when you sign out, when
 the session expires or is revoked while the console is open, and when `catalog-api` cannot be
-reached to confirm it. The open console re-checks its session every 15 seconds and just after
-the session's expiry. Signing out always reaches `catalog-api`, even when the console cannot
+reached to confirm it once the [outage grace](#when-catalog-api-is-down) is over. The open
+console re-checks its session every 15 seconds and just after the session's expiry. Signing out always reaches `catalog-api`, even when the console cannot
 confirm the session itself. Whatever `catalog-api` answers, it clears the session cookie and
 drops the console's cached copy of the session and every outstanding WebSocket ticket for it.
 If the console itself cannot be reached, the next load of the page signs out again before it
@@ -98,8 +103,8 @@ resumes anything. The login form says
 other answer, or none, is reported as an unconfirmed sign-out, because the session may still be
 valid until it expires. The browser loses the session either way. A session that expires, or
 that `catalog-api` calls invalid, clears the cookie too, but a `catalog-api` outage leaves the
-cookie in place, so a reload resumes the session once it is back. A session revoked elsewhere
-stops working for HTTP requests within the 30-second cache window. Older consoles kept the
+cookie in place, so the login form resumes the session by itself once it is back. A session
+revoked elsewhere stops working for HTTP requests within the 30-second cache window. Older consoles kept the
 bearer in the browser's `localStorage`. The first load of this console signs that bearer out at
 `catalog-api` and removes it, so you sign in again once.
 
@@ -110,7 +115,7 @@ bypassing the cache. A missing, reused, expired, or logged-out ticket is closed 
 `4401`, as is an open socket whose session stops being valid: the socket asks `catalog-api`
 again, bypassing the cache, on a fixed 30-second schedule and at the session's expiry, so a
 revocation closes it within 30 seconds. When `catalog-api` cannot answer for the socket's
-session, it is closed with `4503` instead; the browser keeps the session and retries the socket
+session, the socket keeps its feed while the outage grace lasts and is closed with `4503` after; the browser keeps the session and retries the socket
 after 5 seconds, doubling the wait up to 60 seconds and resetting it once a socket delivers data.
 Every reconnect waits on that backoff, so a refused socket never turns into a reconnect loop.
 The console never expects frames from the browser; any it receives are discarded and cannot
@@ -118,6 +123,37 @@ delay a re-check. The
 console removes the ticket from the request's query string before its access log or request
 spans read it and redacts it from server log lines, but a reverse proxy in front of the console
 keeps its own access log: configure it not to log query strings for `/ws`.
+The console also refuses a socket whose `Origin` header is missing or names a different host or
+port than the `Host` it was sent to (close code `1008`, before the ticket is spent), so a page on
+another origin cannot read the feed even with a ticket. The refused origin is logged at warning
+level; behind a reverse proxy, keep the browser's `Host` and `Origin` (see
+[configuration](configuration.md#admin-session-cookie-and-reverse-proxies)).
+
+### When catalog-api is down
+
+An outage of `catalog-api` does not take the console away. A session `catalog-api` confirmed
+within the last 5 minutes (`SESSION_GRACE_SECONDS`, see
+[configuration](configuration.md); never past the session's own expiry) stays open
+**read-only** while `catalog-api` cannot be reached or answers 502, 503, or 504:
+
+- The Overview, its live feed, the queue and datastore views, and the history tabs keep working.
+  Views whose data comes from `catalog-api` itself (extractions, users, audit log, ledger,
+  extraction analysis) cannot load until it is back.
+- A banner across the top says the console is read-only, and until when.
+- Every action (triggering an extraction, replaying or purging a DLQ, generating a prompt) is
+  disabled, and the console refuses any state-changing request with `503` and
+  `"reason": "read-only"`, because it cannot confirm the session is still valid.
+- `GET /api/session` answers `"verified": false` with `"grace_until"`; once `catalog-api`
+  confirms the session again the banner goes and the actions come back, within 15 seconds.
+
+The grace runs from the last time `catalog-api` confirmed the session, so it cannot extend
+itself. A `429`, another error, or a malformed answer from `catalog-api` is not an outage: it
+ends the grace at once, as does a session `catalog-api` calls invalid and signing out. A session
+the console never confirmed (for example after the console itself restarted) gets no grace.
+
+When the grace is over, the console shows the login form with the reason. That form keeps
+checking by itself every 10 seconds and opens the console again, without a reload, as soon as
+`catalog-api` confirms the session; the same happens when the console itself was unreachable.
 
 ## Reading the Overview
 
@@ -260,6 +296,19 @@ raised once, by the datastore rule, not twice.
 A pipeline none of whose services answered stays on the Overview, marked **Pipeline down**, and
 raises one critical item; it is not hidden.
 
+Scripts read the same pipelines from three routes, all served from the one snapshot the Overview
+draws, so they always list the same pipelines and agree on which are down. Every configured
+pipeline is listed in each, down or not:
+
+| Route | Each pipeline's entry |
+| --- | --- |
+| `GET /api/metrics` | `pipelines.<name>`: `down`, `services`, `queues`, `queues_available` |
+| `GET /api/services` | `<name>`: `{"down": …, "services": [...]}` |
+| `GET /api/queues` | `<name>`: `{"down": …, "queues_available": …, "queues": [...]}`, with `queues` `null` when the broker scrape failed |
+
+A service of a down pipeline has `status` `unknown`, `last_seen` `null`, and the reason it gave no
+answer in `error`, in all three routes.
+
 **One-shot jobs** are listed under their own heading. `schema-init` and `rabbitmq-dlq-policy-init`
 leave no record the console can read (their only trace is a container exit state, behind the Docker
 socket, which the console never has), so they read **Not monitored**. `embeddings` shows its last
@@ -271,9 +320,16 @@ shows the last load that finished, not a run that failed or is still going.
 
 Under the header, on every tab, the attention bar lists everything that needs an operator and is
 hidden while nothing does. It shows a count and every critical (◆) and warning (▲) item, critical
-first, and **Hide** collapses the list until a new item appears. Each item opens what it is about:
-a queue item opens that matrix cell's detail drawer, a service item scrolls to its node, a
-datastore item opens the Storage tab, and a Grafana alert opens in Grafana.
+first. The list has a height cap so the tabs stay in reach; when items are past it, **N more**
+under the list says how many and shows them all (**Show fewer** puts the cap back). Each item opens
+what it is about: a queue item opens that matrix cell's detail drawer, a service item scrolls to its
+node, a datastore item opens the Storage tab, and a Grafana alert opens in Grafana.
+
+On a desktop the list is open, and **Hide** collapses it until a new item appears. On a phone (640 px
+wide or less, or 479 px tall or less when the phone is held sideways) the bar starts as a one-line
+summary, such as "17 items need attention · 3 critical", and **Show** opens the list. A new item
+updates the count and is announced to screen readers, but it does not open the list. The bar stays
+the way you left it, open or collapsed, until you close the browser tab or sign out.
 
 | Item | Severity |
 |---|---|
@@ -292,7 +348,12 @@ items derived from the live feed and says "Grafana alerts unavailable".
 
 The header status (Operational, Warning, Critical, Offline) is computed from the same items. It
 reads Unknown only before the console has reported any pipeline or datastore, and Connecting until
-the first reading.
+the first reading. Beside it, the age of the reading on the board ("updated 4s ago") counts up
+every second. The console publishes a reading every two seconds even while a datastore does not
+answer, so after 10 seconds without a new one the header reads **Stale** (or **No reading** before
+the first), and the Overview's figures are dimmed under a banner naming the reading they come from:
+they are no longer live. A datastore that has not answered the console for three seconds is shown
+as "No answer" with how long, keeps the figures it last gave, and raises a critical item.
 
 ## Triggering an extraction
 
@@ -349,12 +410,36 @@ Dead-letter queues (DLQs) collect messages that consumers failed to process. Eac
 | `groovemap-musicbrainz-brainztableinator-release-groups.dlq` | `musicbrainz-sql-loader`       |
 | `groovemap-musicbrainz-brainztableinator-releases.dlq`       | `musicbrainz-sql-loader`       |
 
+Each row shows the queue's depth, read from the same live reading as the Overview (the broker is
+scraped every two seconds), and follows it as new readings arrive:
+
+| Depth shown | Meaning |
+| --- | --- |
+| `12 messages` | The queue held that many messages at the latest reading. |
+| `12 messages (not live)` | The figure is from the last reading, but no new reading has arrived for a while. |
+| `unavailable` | The last broker scrape for that pipeline failed, so the depth is not known. |
+| `not reported` | The broker answered but did not list this queue, so the depth is not known. |
+| `no reading yet` | No reading has arrived since you signed in. |
+
+When a live reading says a queue holds 0 messages, its **Replay** and **Purge** buttons are
+disabled: there is nothing to act on. An unknown or stale depth never disables them. Both confirm
+dialogs say how many messages the queue held at the last reading and when that reading was taken,
+or why the count is unknown, before anything is sent.
+
+**Replaying** moves the parked messages back to their work queue, so the consumer processes them
+again. Do this after fixing whatever made them fail (a consumer bug, a datastore outage), when the
+messages themselves are good. One Replay moves up to catalog-api's per-request limit; the result
+says how many moved and how many remain, so press Replay again while any remain. If the work queue
+no longer exists, nothing is moved. If the broker fails part-way, the result says how many moved and
+the rest stay in the DLQ. A message that fails again is dead-lettered again. Replays are recorded in
+the audit log as `dlq.replay`.
+
 **Purging** permanently deletes all messages in a DLQ. Do this when:
 
 - Messages are known-bad and will never succeed on retry
 - After fixing the root cause and retriggering an extraction
 
-Purging cannot be undone.
+Purging cannot be undone. Purges are recorded in the audit log as `dlq.purge`.
 
 DLQ names follow the promoted producer-contract pattern
 `{exchange-prefix}-{consumer}-{entity}.dlq`. The consumer keys in the queue names

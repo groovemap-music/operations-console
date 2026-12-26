@@ -103,6 +103,74 @@ describe('shared history time range', () => {
         expect(document.getElementById('sh-error-msg').textContent).toContain('History unavailable');
     });
 
+    function summaryTiles() {
+        return Object.fromEntries(
+            [...document.getElementById('queue-summary-tiles').children].map((card) => {
+                const [label, row] = card.children;
+                return [label.textContent, row.firstChild.textContent];
+            }),
+        );
+    }
+
+    it('shows depth, DLQ messages and consumers as no data, not 0, when history is unavailable', async () => {
+        app.authFetch = vi.fn().mockResolvedValue({
+            ok: false,
+            status: 503,
+            json: async () => ({ detail: 'history unavailable', reason: 'ConnectError' }),
+        });
+        await app.fetchQueueHistory('24h');
+        const tiles = summaryTiles();
+        expect(tiles['Total Queue Depth']).toBe('No data');
+        expect(tiles['DLQ Messages']).toBe('No data');
+        expect(tiles['Active Consumers']).toBe('No data');
+        expect(tiles['Avg Publish Rate']).toBe('No rate data');
+        expect(tiles['Avg Ack Rate']).toBe('No rate data');
+        expect(Object.values(tiles)).not.toContain('0');
+    });
+
+    it('shows a series with no points, or no reading for a field, as no data', () => {
+        app.renderQueueSummaryTiles({
+            queues: [
+                { queue_name: 'a', data_points: [] },
+                { queue_name: 'b', data_points: [{ messages_ready: null, consumers: null }] },
+            ],
+            dlq_summary: [{ queue_name: 'a.dlq', data_points: [] }],
+        });
+        const tiles = summaryTiles();
+        expect(tiles['Total Queue Depth']).toBe('No data');
+        expect(tiles['DLQ Messages']).toBe('No data');
+        expect(tiles['Active Consumers']).toBe('No data');
+        expect(document.querySelector('#queue-summary-tiles svg')).toBeNull();
+    });
+
+    it('still shows a real zero reading as 0, and sums only the queues that have a reading', () => {
+        app.renderQueueSummaryTiles({
+            queues: [
+                { queue_name: 'a', data_points: [{ messages_ready: 0, consumers: 0 }] },
+                { queue_name: 'b', data_points: [] },
+            ],
+            dlq_summary: [
+                { queue_name: 'a.dlq', data_points: [{ messages_ready: 3 }] },
+                { queue_name: 'b.dlq', data_points: [{ messages_ready: null }] },
+            ],
+        });
+        const tiles = summaryTiles();
+        expect(tiles['Total Queue Depth']).toBe('0');
+        expect(tiles['Active Consumers']).toBe('0');
+        expect(tiles['DLQ Messages']).toBe('3');
+    });
+
+    it('marks a DLQ card with no reading with a dash instead of 0', () => {
+        app.renderDlqGrid({
+            dlq_summary: [
+                { queue_name: 'x.dlq', data_points: [] },
+                { queue_name: 'y.dlq', data_points: [{ messages_ready: 0 }] },
+            ],
+        });
+        const values = [...document.getElementById('dlq-grid').children].map((card) => card.children[1].firstChild.textContent);
+        expect(values).toEqual(['—', '0']);
+    });
+
     it('shows a missing publish or ack rate as no data, not 0/s', () => {
         const queues = [{ queue_name: 'q', data_points: [{ publish_rate: null, ack_rate: 2 }] }];
         expect(app._avgLatest(queues, 'publish_rate')).toBeNull();

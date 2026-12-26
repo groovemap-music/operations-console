@@ -141,7 +141,7 @@ describe('admin.js owns the session', () => {
 
     it.each([
         [401, { reason: 'invalid' }, 'Your session expired or was revoked. Sign in again.'],
-        [503, { reason: 'unavailable' }, 'catalog-api is unreachable, so your session could not be verified. Sign in again once it is back.'],
+        [503, { reason: 'unavailable' }, 'catalog-api is unreachable, so your session could not be verified. The console resumes by itself once it is back.'],
     ])('returns a cookie session answered %i to the login form with its reason', async (status, body, message) => {
         installFetch({ '/api/session': () => jsonResponse(status, body) });
         new classes.AdminDashboard();
@@ -411,6 +411,186 @@ describe('admin.js owns the session', () => {
     });
 });
 
+// A catalog-api outage is not an ending. While the console holds a session catalog-api confirmed
+// moments ago, it answers `verified: false` with a `grace_until`: the console stays open, read-only.
+// Once that grace is over (or the console never confirmed the session), the login form shows the
+// outage and keeps asking by itself, so the console comes back without a reload.
+describe('a catalog-api outage keeps the console readable and comes back by itself', () => {
+    const GRACE_SESSION = () => ({ ...LIVE_SESSION, verified: false, grace_until: new Date(Date.now() + 300_000).toISOString() });
+    const VERIFIED_SESSION = () => ({ ...LIVE_SESSION, verified: true, grace_until: null });
+    const actionButtons = () => [...document.querySelectorAll('[data-console-action]')];
+    const posts = (fetchMock) => fetchMock.mock.calls.filter(([, options]) => options?.method === 'POST').map(([url]) => url);
+
+    function consoleRoutes(session) {
+        return {
+            '/api/session': () => session(),
+            '/api/queue-prefixes': () => jsonResponse(200, { discogs: 'groovemap-discogs', musicbrainz: 'groovemap-musicbrainz' }),
+            '/admin/api/extractions': () => jsonResponse(200, { extractions: [] }),
+        };
+    }
+
+    // A reading in which every DLQ holds messages, so only the read-only state can disable them.
+    function announceParkedMessages() {
+        document.dispatchEvent(new CustomEvent('console:reading', {
+            detail: { reading: { pipelines: { discogs: { queues_available: true, queues: [] }, musicbrainz: { queues_available: true, queues: [] } } }, stale: false },
+        }));
+    }
+
+    it('keeps the console open mid-use, with a banner and every action disabled, then lifts it once verified', async () => {
+        vi.useFakeTimers();
+        let answer = () => jsonResponse(200, VERIFIED_SESSION());
+        const fetchMock = installFetch(consoleRoutes(() => answer()));
+        const app = new classes.AdminDashboard();
+        await flush();
+        expect(visible('console-view')).toBe(true);
+        expect(document.getElementById('session-read-only-banner').hidden).toBe(true);
+        expect(actionButtons().filter((button) => !button.dataset.dlqAction).every((button) => !button.disabled)).toBe(true);
+
+        answer = () => jsonResponse(200, GRACE_SESSION());
+        await vi.advanceTimersByTimeAsync(15000);
+
+        expect(visible('console-view')).toBe(true);
+        expect(visible('login-view')).toBe(false);
+        expect(events.map((event) => event.name)).not.toContain('console:signed-out');
+        const banner = document.getElementById('session-read-only-banner');
+        expect(banner.hidden).toBe(false);
+        expect(banner.getAttribute('role')).toBe('status');
+        expect(document.getElementById('session-read-only-detail').textContent).toMatch(/read-only until .+: every action is disabled/);
+        expect(document.getElementById('console-view').hasAttribute('data-read-only')).toBe(true);
+        expect(actionButtons().length).toBeGreaterThanOrEqual(4);
+        for (const button of actionButtons()) expect(button.disabled, button.id || button.dataset.dlqAction).toBe(true);
+
+        // Even a caller that skips the disabled button sends nothing that changes state.
+        vi.spyOn(globalThis, 'confirm').mockReturnValue(true);
+        await app.triggerExtraction('discogs');
+        await app.purgeDlq('groovemap-discogs-artists-dlq');
+        await app.replayDlq('groovemap-discogs-artists-dlq');
+        expect(posts(fetchMock)).toEqual([]);
+        expect(document.getElementById('trigger-discogs-btn').disabled).toBe(true);
+
+        answer = () => jsonResponse(200, VERIFIED_SESSION());
+        await vi.advanceTimersByTimeAsync(15000);
+
+        expect(document.getElementById('session-read-only-banner').hidden).toBe(true);
+        expect(document.getElementById('console-view').hasAttribute('data-read-only')).toBe(false);
+        expect(document.getElementById('trigger-discogs-btn').disabled).toBe(false);
+        expect(document.getElementById('ea-ai-generate-btn').disabled).toBe(false);
+    });
+
+    it('opens read-only straight away when the first answer is already a grace', async () => {
+        installFetch(consoleRoutes(() => jsonResponse(200, GRACE_SESSION())));
+        new classes.AdminDashboard();
+        await flush();
+        announceParkedMessages();
+
+        expect(visible('console-view')).toBe(true);
+        expect(document.getElementById('session-read-only-banner').hidden).toBe(false);
+        for (const button of actionButtons()) expect(button.disabled).toBe(true);
+    });
+
+    it.each(['unavailable', 'console-unreachable'])('retries a login form shown for %s by itself and resumes without a reload', async (reason) => {
+        vi.useFakeTimers();
+        let up = false;
+        const fetchMock = installFetch(consoleRoutes(() => {
+            if (up) return jsonResponse(200, VERIFIED_SESSION());
+            if (reason === 'console-unreachable') throw new TypeError('Failed to fetch');
+            return jsonResponse(503, { reason });
+        }));
+        new classes.AdminDashboard();
+        await flush();
+        expect(visible('login-view')).toBe(true);
+        expect(document.getElementById('login-reason').dataset.reason).toBe(reason);
+
+        await vi.advanceTimersByTimeAsync(10000);
+        expect(visible('login-view')).toBe(true);
+        expect(document.getElementById('login-reason').dataset.reason).toBe(reason);
+        const sessionChecks = () => fetchMock.mock.calls.filter(([url]) => url === '/api/session').length;
+        expect(sessionChecks()).toBe(2);
+
+        up = true;
+        await vi.advanceTimersByTimeAsync(10000);
+
+        expect(visible('console-view')).toBe(true);
+        expect(visible('login-view')).toBe(false);
+        expect(events.map((event) => event.name)).toContain('console:authenticated');
+    });
+
+    it('returns to the login form mid-use once the grace is over, and resumes by itself after the outage', async () => {
+        vi.useFakeTimers();
+        let answer = () => jsonResponse(200, VERIFIED_SESSION());
+        installFetch(consoleRoutes(() => answer()));
+        new classes.AdminDashboard();
+        await flush();
+
+        answer = () => jsonResponse(503, { reason: 'unavailable' });
+        await vi.advanceTimersByTimeAsync(15000);
+        expect(visible('login-view')).toBe(true);
+        expect(document.getElementById('login-reason').dataset.reason).toBe('unavailable');
+
+        answer = () => jsonResponse(200, VERIFIED_SESSION());
+        await vi.advanceTimersByTimeAsync(10000);
+        expect(visible('console-view')).toBe(true);
+        expect(document.getElementById('session-read-only-banner').hidden).toBe(true);
+    });
+
+    it('stops retrying once the session turns out to have ended', async () => {
+        vi.useFakeTimers();
+        let answer = () => jsonResponse(503, { reason: 'unavailable' });
+        const fetchMock = installFetch(consoleRoutes(() => answer()));
+        new classes.AdminDashboard();
+        await flush();
+
+        answer = () => jsonResponse(401, { reason: 'invalid' });
+        await vi.advanceTimersByTimeAsync(10000);
+        expect(document.getElementById('login-reason').dataset.reason).toBe('invalid');
+
+        const checks = fetchMock.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(60000);
+        expect(fetchMock.mock.calls.length).toBe(checks);
+        expect(visible('login-view')).toBe(true);
+    });
+
+    it('never retries a login form shown for an ended session', async () => {
+        vi.useFakeTimers();
+        const fetchMock = installFetch(consoleRoutes(() => jsonResponse(401, { reason: 'invalid' })));
+        new classes.AdminDashboard();
+        await flush();
+        const checks = fetchMock.mock.calls.length;
+
+        await vi.advanceTimersByTimeAsync(60000);
+        expect(fetchMock.mock.calls.length).toBe(checks);
+    });
+
+    it('lets a sign-in during the outage win over a retry still in flight', async () => {
+        vi.useFakeTimers();
+        let release;
+        let held = false;
+        const fetchMock = installFetch({
+            ...consoleRoutes(() => {
+                if (!held) return jsonResponse(503, { reason: 'unavailable' });
+                return new Promise((resolve) => { release = () => resolve(jsonResponse(401, { reason: 'invalid' })); });
+            }),
+            '/admin/api/login': () => jsonResponse(200, {}),
+        });
+        const app = new classes.AdminDashboard();
+        await flush();
+
+        held = true;
+        await vi.advanceTimersByTimeAsync(10000);  // the retry's check is now in flight
+        held = false;
+        fetchMock.mockClear();
+        installFetch({ ...consoleRoutes(() => jsonResponse(200, VERIFIED_SESSION())), '/admin/api/login': () => jsonResponse(200, {}) });
+        document.getElementById('login-email').value = 'ops@example.com';
+        document.getElementById('login-password').value = 'secret';
+        await app.login();
+        expect(visible('console-view')).toBe(true);
+
+        release();  // the stale retry answers "invalid" for the earlier generation
+        await flush();
+        expect(visible('console-view')).toBe(true);
+    });
+});
+
 describe('dashboard.js reads only inside a session', () => {
     function startedDashboard(routes) {
         const fetchMock = installFetch(routes);
@@ -593,6 +773,6 @@ describe('dashboard.js reads only inside a session', () => {
         expect(socket.closedWith).toBe(1000);
         expect(FakeWebSocket.instances).toHaveLength(1);
         expect(fetchMock.mock.calls.length).toBe(callsBefore);
-        expect(document.querySelector('.status-text').textContent).toBe('Disconnected');
+        expect(document.querySelector('.status-text').dataset.feed).toBe('disconnected');
     });
 });

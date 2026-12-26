@@ -10,8 +10,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from dashboard import __version__
 from dashboard.dashboard import (
     ACTIVE_POLL_SECONDS,
+    HEALTH_STALE_SECONDS,
     IDLE_POLL_SECONDS,
     PIPELINE_CONFIGS,
     VIEWER_GRACE_SECONDS,
@@ -297,7 +299,10 @@ class TestDashboardAppMetrics:
             with (
                 patch.object(app, "get_service_statuses", new_callable=AsyncMock, return_value=mock_services),
                 patch.object(app, "get_queue_info", new_callable=AsyncMock, return_value=mock_queues),
-                patch.object(app, "get_database_info", new_callable=AsyncMock, return_value=mock_databases),
+                patch.object(app, "get_platform_health", new_callable=AsyncMock, return_value=[]),
+                patch.object(app, "get_job_status", new_callable=AsyncMock, return_value=[]),
+                patch.object(app, "read_postgres", new_callable=AsyncMock, return_value=mock_databases[0]),
+                patch.object(app, "read_neo4j", new_callable=AsyncMock, return_value=None),
             ):
                 metrics = await app.collect_all_metrics()
 
@@ -751,7 +756,7 @@ class TestDashboardAppDataCollection:
         first = _queue_body(published=100, acked=40)
         second = _queue_body(published=150, acked=70)
 
-        with patch("dashboard.dashboard.time.monotonic", side_effect=[1000.0, 1002.0]):
+        with patch("dashboard.dashboard._sample_time", side_effect=[1000.0, 1002.0]):
             with patch.object(app, "_http", self._scrape(first)):
                 before = await app.get_queue_info("groovemap")
             with patch.object(app, "_http", self._scrape(second)):
@@ -766,7 +771,7 @@ class TestDashboardAppDataCollection:
         bodies = [_queue_body(published=500, acked=400), _queue_body(published=5, acked=2), _queue_body(published=25, acked=12)]
         rates = []
 
-        with patch("dashboard.dashboard.time.monotonic", side_effect=[0.0, 2.0, 4.0]):
+        with patch("dashboard.dashboard._sample_time", side_effect=[0.0, 2.0, 4.0]):
             for body in bodies:
                 with patch.object(app, "_http", self._scrape(body)):
                     queue = (await app.get_queue_info("groovemap"))[0]
@@ -784,7 +789,7 @@ class TestDashboardAppDataCollection:
 
         # A fresh app is a console restart: its first poll has no baseline.
         app = self._queue_app()
-        with patch("dashboard.dashboard.time.monotonic", side_effect=[0.0, 2.0, 4.0]):
+        with patch("dashboard.dashboard._sample_time", side_effect=[0.0, 2.0, 4.0]):
             for body in bodies:
                 with patch.object(app, "_http", self._scrape(body)):
                     queues = await app.get_queue_info("groovemap")
@@ -798,7 +803,7 @@ class TestDashboardAppDataCollection:
         bodies = [_queue_body(published=100, acked=0), "", _queue_body(published=300, acked=0)]
         results = []
 
-        with patch("dashboard.dashboard.time.monotonic", side_effect=[0.0, 2.0, 4.0]):
+        with patch("dashboard.dashboard._sample_time", side_effect=[0.0, 2.0, 4.0]):
             for body in bodies:
                 with patch.object(app, "_http", self._scrape(body)):
                     results.append(await app.get_queue_info("groovemap"))
@@ -812,7 +817,7 @@ class TestDashboardAppDataCollection:
         app = self._queue_app()
         idle = 'rabbitmq_detailed_queue_messages{vhost="/",queue="groovemap-q"} 0\n'
 
-        with patch("dashboard.dashboard.time.monotonic", side_effect=[0.0, 2.0]):
+        with patch("dashboard.dashboard._sample_time", side_effect=[0.0, 2.0]):
             with patch.object(app, "_http", self._scrape(idle)):
                 await app.get_queue_info("groovemap")
             with patch.object(app, "_http", self._scrape(_queue_body(published=10, acked=4))):
@@ -832,7 +837,7 @@ class TestDashboardAppDataCollection:
             'rabbitmq_detailed_queue_exchange_messages_published_total{vhost="/",exchange="b",queue="groovemap-q"} 40\n'
         )
 
-        with patch("dashboard.dashboard.time.monotonic", side_effect=[0.0, 3.0]):
+        with patch("dashboard.dashboard._sample_time", side_effect=[0.0, 3.0]):
             with patch.object(app, "_http", self._scrape(body)):
                 await app.get_queue_info("groovemap")
             with patch.object(app, "_http", self._scrape(later)):
@@ -1221,14 +1226,19 @@ class TestFastAPIEndpoints:
         test_app = FastAPI(default_response_class=JSONResponse)
         test_app.get("/health")(health_check)
 
-        with TestClient(test_app) as client:
+        with patch("dashboard.dashboard.get_config", return_value=Mock()):
+            console_app = DashboardApp()
+        with patch("dashboard.dashboard.dashboard", console_app), TestClient(test_app) as client:
             response = client.get("/health")
             assert response.status_code == 200
             data = response.json()
             assert data["status"] == "healthy"
-            assert data["service"] == "dashboard"
+            assert data["service"] == "operations-console"
+            assert data["version"] == __version__
             assert "timestamp" in data
-            assert "uptime" in data
+            assert data["last_cycle_at"] is None  # nothing published yet: the age runs from startup
+            assert 0 <= data["last_cycle_age_seconds"] < HEALTH_STALE_SECONDS
+            assert data["uptime_seconds"] >= 0
 
     @pytest.mark.asyncio
     async def test_get_metrics_with_data(self) -> None:
@@ -1302,7 +1312,7 @@ class TestFastAPIEndpoints:
 
     @pytest.mark.asyncio
     async def test_get_services(self) -> None:
-        """Test /api/services endpoint."""
+        """/api/services serves the snapshot's services and down flag; it does not poll the services itself."""
         from fastapi import FastAPI
         from fastapi.responses import JSONResponse
 
@@ -1321,6 +1331,9 @@ class TestFastAPIEndpoints:
 
         mock_dashboard_instance = Mock()
         mock_dashboard_instance.get_service_statuses = AsyncMock(return_value=mock_services)
+        mock_dashboard_instance.latest_metrics = SystemMetrics(
+            pipelines={"discogs": PipelineMetrics(services=mock_services, queues=[])}, databases=[], timestamp=datetime.now(UTC)
+        )
 
         with patch("dashboard.dashboard.dashboard", mock_dashboard_instance):
             test_app = FastAPI(default_response_class=JSONResponse)
@@ -1331,8 +1344,9 @@ class TestFastAPIEndpoints:
                 assert response.status_code == 200
                 data = response.json()
                 assert isinstance(data, dict)
-                assert "discogs" in data
-                assert data["discogs"][0]["name"] == "extractor-discogs"
+                assert data["discogs"]["down"] is False
+                assert data["discogs"]["services"][0]["name"] == "extractor-discogs"
+                mock_dashboard_instance.get_service_statuses.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_get_queues(self) -> None:
@@ -1368,8 +1382,8 @@ class TestFastAPIEndpoints:
                 assert response.status_code == 200
                 data = response.json()
                 assert isinstance(data, dict)
-                assert "discogs" in data
-                assert data["discogs"][0]["name"] == "groovemap.artists"
+                assert data["discogs"]["down"] is False
+                assert data["discogs"]["queues"][0]["name"] == "groovemap.artists"
 
     @pytest.mark.asyncio
     async def test_get_databases(self) -> None:
@@ -1390,7 +1404,9 @@ class TestFastAPIEndpoints:
         ]
 
         mock_dashboard_instance = Mock()
-        mock_dashboard_instance.get_database_info = AsyncMock(return_value=mock_databases)
+        mock_dashboard_instance.latest_metrics = SystemMetrics(pipelines={}, databases=mock_databases, timestamp=datetime.now(UTC))
+        # The route serves the snapshot: it never reads a datastore itself, so one that hangs cannot hold it.
+        mock_dashboard_instance.get_database_info = AsyncMock(side_effect=AssertionError("read per request"))
 
         with patch("dashboard.dashboard.dashboard", mock_dashboard_instance):
             test_app = FastAPI(default_response_class=JSONResponse)
@@ -1574,6 +1590,7 @@ class TestWebSocketGeneralException:
         mock_ws = AsyncMock()
         mock_ws.scope = {WS_TICKET_SCOPE_KEY: _ws_ticket(fake_catalog)}
         mock_ws.accept = AsyncMock()
+        mock_ws.headers = {"origin": "http://testserver", "host": "testserver"}
         mock_ws.send_text = AsyncMock()
         # Make receive raise a generic exception (not WebSocketDisconnect)
         mock_ws.receive = AsyncMock(side_effect=RuntimeError("network error"))
@@ -1718,12 +1735,13 @@ class TestMainEntryPoint:
 
             main()
 
-        mock_setup_logging.assert_called_once_with("dashboard", log_file=Path("/logs/dashboard.log"))
+        mock_setup_logging.assert_called_once_with("operations-console", log_file=Path("/logs/dashboard.log"))
         mock_run.assert_called_once_with(
             "dashboard.dashboard:app",
             host="0.0.0.0",  # noqa: S104
             port=8003,
             reload=False,
+            server_header=False,
             log_level="info",
         )
 

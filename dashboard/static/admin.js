@@ -30,6 +30,7 @@ function buildDlqItems(prefixes) {
     return DLQ_CONSUMER_GROUPS.flatMap(({ source, consumer, types }) =>
         types.map(type => ({
             queue: `${prefixes[source]}-${consumer}-${type}.dlq`,
+            source,
             service: consumer,
             type,
         }))
@@ -39,6 +40,29 @@ function buildDlqItems(prefixes) {
 let DLQ_ITEMS = buildDlqItems(DLQ_SOURCE_PREFIXES);
 
 let DLQ_NAMES = DLQ_ITEMS.map(item => item.queue);
+
+// A dead-letter queue's depth in a live reading (the /api/metrics snapshot the Overview shows; a
+// pipeline's id is its source). The broker scrape is per pipeline and reports every queue under its
+// prefix, dead-letter queues included. Kinds: 'count' with `messages`; 'unavailable' when that
+// pipeline's broker scrape failed; 'unreported' when the scrape answered without this queue (or the
+// pipeline is not in the reading); 'none' before any reading has arrived.
+function dlqDepthIn(reading, source, queue) {
+    if (!reading || typeof reading !== 'object' || !reading.pipelines) return { kind: 'none' };
+    const pipeline = reading.pipelines[source];
+    if (pipeline && pipeline.queues_available === false) return { kind: 'unavailable' };
+    const found = (pipeline?.queues || []).find(q => q && q.name === queue);
+    if (!found || !Number.isFinite(found.messages)) return { kind: 'unreported' };
+    return { kind: 'count', messages: found.messages };
+}
+
+function messageCount(n) {
+    return `${Number(n).toLocaleString()} message${n === 1 ? '' : 's'}`;
+}
+
+// A DLQ row's Replay and Purge buttons. Below the sm breakpoint (a phone) each is a 44 px touch
+// target, the size the platform guidelines ask of a control, and Purge cannot be undone.
+const DLQ_ACTION_BUTTON = 'text-[10px] px-3 py-1 max-sm:min-h-11 max-sm:px-4 rounded font-bold uppercase tracking-wider '
+    + 'hover:opacity-80 transition-opacity flex items-center justify-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed';
 
 // The admin bearer lives in an HttpOnly session cookie the console sets at sign-in, so no
 // script here can read it; the browser attaches it to every console request by itself. Every
@@ -81,14 +105,21 @@ const SESSION_END_MESSAGES = {
     'signed-out-unconfirmed': 'You are signed out of this browser, but catalog-api did not confirm the sign-out, so the session may still be valid until it expires.',
     missing: 'Your session expired or was revoked. Sign in again.',
     invalid: 'Your session expired or was revoked. Sign in again.',
-    unavailable: 'catalog-api is unreachable, so your session could not be verified. Sign in again once it is back.',
-    'console-unreachable': 'The operations console could not be reached. Sign in again once it is back.',
+    unavailable: 'catalog-api is unreachable, so your session could not be verified. The console resumes by itself once it is back.',
+    'console-unreachable': 'The operations console could not be reached. This page resumes by itself once it is back.',
 };
 
 // Reasons after which the session is over: the console has cleared its cookie (or is retried
-// until it does). After an outage the session may still be live, so the cookie is kept and a
-// reload resumes the session once the dependency is back.
+// until it does). After an outage the session may still be live, so the cookie is kept.
 const SESSION_DISCARD_REASONS = new Set(['signed-out', 'signed-out-unconfirmed', 'missing', 'invalid']);
+
+// Outages, not endings: the login form asks the console again this often, by itself, and
+// resumes the session as soon as it is confirmed, without a reload.
+const SESSION_RETRY_REASONS = new Set(['unavailable', 'console-unreachable']);
+const LOGIN_RETRY_INTERVAL_MS = 10000;
+
+// What an action says while catalog-api cannot re-verify the session (the console is read-only).
+const READ_ONLY_ACTION_MESSAGE = 'catalog-api is unreachable, so the console is read-only: actions resume once it can verify your session again.';
 
 // One time range, shared by every history view, persisted across reloads.
 const RANGE_STORAGE_KEY = 'console_range';
@@ -291,6 +322,147 @@ function _emptyRow(colSpan, message) {
     return tr;
 }
 
+// ─── Tab bar ──────────────────────────────────────────────────────────────────
+//
+// The ten tabs are wider than a phone, and at 1440 px the last one is cut to its first letters. The
+// bar scrolls sideways; this marks each edge that has tabs past it with a fade and an arrow that
+// pages the bar that way, keeps the chosen tab clear of those fades, and gives the bar the ARIA
+// tablist keyboard model: one tab stop, arrow keys, Home and End.
+class TabStrip {
+    // How far past an edge a tab must reach before that edge counts as clipped (sub-pixel layout).
+    static EDGE_SLACK_PX = 1;
+    // Room kept beside a revealed tab so it never sits under an edge's fade and arrow (.tab-scroll width).
+    static CUE_PX = 48;
+
+    // Which edges of a scrolled box have content past them.
+    static clipping({ scrollLeft, scrollWidth, clientWidth }) {
+        const slack = TabStrip.EDGE_SLACK_PX;
+        return { start: scrollLeft > slack, end: scrollWidth - clientWidth - scrollLeft > slack };
+    }
+
+    // The scrollLeft that brings `item` (a viewport box) fully into `bar` (another), clear of the cues.
+    static revealOffset({ scrollLeft, bar, item, cue = TabStrip.CUE_PX }) {
+        if (item.left < bar.left + cue) return scrollLeft - (bar.left + cue - item.left);
+        if (item.right > bar.right - cue) return scrollLeft + (item.right - (bar.right - cue));
+        return scrollLeft;
+    }
+
+    static attach(bar, onSelect) {
+        return bar ? new TabStrip(bar, onSelect) : null;
+    }
+
+    constructor(bar, onSelect) {
+        this.bar = bar;
+        this.onSelect = onSelect;
+        const strip = bar.parentElement;
+        this.prev = strip?.querySelector('[data-tab-scroll="prev"]') || null;
+        this.next = strip?.querySelector('[data-tab-scroll="next"]') || null;
+        this.prev?.addEventListener('click', () => this.page(-1));
+        this.next?.addEventListener('click', () => this.page(1));
+        // Whether the tab to keep in view is wholly in view and clear of the cues: kept up to date on
+        // every scroll, so a resize can tell a bar the user scrolled away from from one that was following.
+        this.following = true;
+        this.resizing = false;
+        bar.addEventListener('scroll', () => { this.following = this.isClear(this.watched()); this.update(); }, { passive: true });
+        bar.addEventListener('keydown', (event) => this.onKeydown(event));
+        window.addEventListener('resize', () => this.resized());
+        // The bar's own box, and each tab's: a label can widen (the web fonts arriving, a zoom) while
+        // the bar keeps its size, and the bar narrows when the page's scrollbar appears.
+        if (typeof ResizeObserver === 'function') {
+            const observer = new ResizeObserver(() => this.resized());
+            for (const el of [bar, ...this.tabs()]) observer.observe(el);
+        }
+        document.fonts?.ready?.then(() => this.update());
+        this.update();
+    }
+
+    tabs() {
+        return [...this.bar.querySelectorAll('[role="tab"]')];
+    }
+
+    // The tab to keep in view: the focused one (keyboard focus never leaves the viewport), else the chosen one.
+    watched() {
+        const focused = document.activeElement?.closest?.('[role="tab"]');
+        if (focused && this.bar.contains(focused)) return focused;
+        return this.bar.querySelector('[role="tab"][aria-selected="true"]');
+    }
+
+    // Is `tab` wholly inside the bar? (No cue margin: at either end of the scroll the cue is hidden,
+    // and a tab beside that end is as far in as it can be.)
+    isClear(tab) {
+        if (!tab) return true;
+        const bar = this.bar.getBoundingClientRect();
+        const item = tab.getBoundingClientRect();
+        return item.left >= bar.left - 1 && item.right <= bar.right + 1;
+    }
+
+    // The bar or a tab changed size (a label widening, the page's scrollbar narrowing the bar). If the
+    // watched tab was in view before, keep it there; if the user had scrolled to look at other tabs,
+    // leave the scroll alone and only refresh the cues. Revealing scrolls the bar and never resizes it,
+    // and the guard stops a resize it did cause from re-entering.
+    resized() {
+        if (this.resizing) return;
+        this.resizing = true;
+        try {
+            const tab = this.watched();
+            if (tab && this.following) this.reveal(tab);
+            else this.update();
+        } finally {
+            this.resizing = false;
+        }
+    }
+
+    // Show the cue on each clipped edge, and only there.
+    update() {
+        const { start, end } = TabStrip.clipping(this.bar);
+        if (this.prev) this.prev.hidden = !start;
+        if (this.next) this.next.hidden = !end;
+    }
+
+    // Scroll most of a bar's width that way, keeping a tab of overlap.
+    page(direction) {
+        const left = direction * Math.max(this.bar.clientWidth - 2 * TabStrip.CUE_PX, TabStrip.CUE_PX);
+        const behavior = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+        if (typeof this.bar.scrollBy === 'function') this.bar.scrollBy({ left, behavior });
+        else this.bar.scrollLeft += left;
+        this.update();
+    }
+
+    // Mark `name` as the selected tab, make it the bar's one tab stop, and scroll it into view.
+    select(name) {
+        let chosen = null;
+        for (const tab of this.tabs()) {
+            const selected = tab.dataset.tab === name;
+            tab.setAttribute('aria-selected', String(selected));
+            tab.tabIndex = selected ? 0 : -1;
+            if (selected) chosen = tab;
+        }
+        if (chosen) this.reveal(chosen);
+    }
+
+    // Sideways only: the page itself never scrolls to show a tab.
+    reveal(tab) {
+        const offset = TabStrip.revealOffset({
+            scrollLeft: this.bar.scrollLeft, bar: this.bar.getBoundingClientRect(), item: tab.getBoundingClientRect(),
+        });
+        if (offset !== this.bar.scrollLeft) this.bar.scrollLeft = offset;
+        this.following = true;
+        this.update();
+    }
+
+    onKeydown(event) {
+        const tabs = this.tabs();
+        const index = tabs.indexOf(event.target.closest?.('[role="tab"]'));
+        if (index < 0) return;
+        const last = tabs.length - 1;
+        const target = { ArrowRight: index === last ? 0 : index + 1, ArrowLeft: index === 0 ? last : index - 1, Home: 0, End: last }[event.key];
+        if (target === undefined) return;
+        event.preventDefault();
+        tabs[target].focus({ preventScroll: true });
+        this.onSelect(tabs[target].dataset.tab);
+    }
+}
+
 class AdminDashboardState {
     constructor() {
         // Bumped whenever a session starts or ends, so an answer about an earlier one is ignored.
@@ -302,6 +474,10 @@ class AdminDashboardState {
         this.signingOut = false;
         this.sessionWatch = null;
         this.sessionExpiryTimer = null;
+        // The login form's own retry after an outage (see SESSION_RETRY_REASONS).
+        this.loginRetryTimer = null;
+        // True while the console holds the session over a catalog-api outage: views stay, actions are disabled.
+        this.readOnly = false;
         this.queueDepthChart = null;
         this.responseTimeChart = null;
         this.auditLogPage = 1;
@@ -320,6 +496,10 @@ class AdminDashboardState {
         this.eaVdPage = 1;
         this.toastHideTimer = null;
         this.toastRemoveTimer = null;
+        // The live reading dashboard.js last announced (null before the first and after sign-out),
+        // and whether it has gone stale; the DLQ Management tab reads each queue's depth from it.
+        this.dlqReading = null;
+        this.dlqReadingStale = false;
     }
 }
 
@@ -351,6 +531,7 @@ class AdminInteractions {
     set signingOut(value) { this.state.signingOut = value; }
     get sessionGeneration() { return this.state.sessionGeneration; }
     set sessionGeneration(value) { this.state.sessionGeneration = value; }
+    get readOnly() { return this.state.readOnly; }
     get refreshInterval() { return this.refreshSubscription.handle; }
     set refreshInterval(value) { this.refreshSubscription.handle = value; }
     get activeTab() { return this.state.activeTab; }
@@ -383,6 +564,8 @@ class AdminInteractions {
     bindEvents() {
         // The live Overview asks for a session check when its ticket or socket is refused.
         document.addEventListener('console:session-check', () => this.onSessionCheckRequested());
+        // Every live reading carries each dead-letter queue's depth; the DLQ rows follow it.
+        document.addEventListener('console:reading', (event) => this.onReading(event.detail));
 
         const loginBtn = document.getElementById('login-btn');
         if (loginBtn) {
@@ -421,6 +604,7 @@ class AdminInteractions {
         document.querySelectorAll('.tab-btn').forEach(btn => {
             btn.addEventListener('click', () => this.switchTab(btn.dataset.tab));
         });
+        this.tabStrip = TabStrip.attach(document.getElementById('tab-bar'), (name) => this.switchTab(name));
 
         document.querySelectorAll('.collapsible-header').forEach(header => {
             header.addEventListener('click', () => {
@@ -524,7 +708,7 @@ class AdminInteractions {
         }
 
         const eaRefreshBtn = document.getElementById('ea-refresh-btn');
-        if (eaRefreshBtn) eaRefreshBtn.addEventListener('click', () => this._eaLoadReport());
+        if (eaRefreshBtn) eaRefreshBtn.addEventListener('click', () => this._eaRefresh());
 
         const eaSelectAll = document.getElementById('ea-select-all');
         if (eaSelectAll) eaSelectAll.addEventListener('change', (e) => this._eaToggleSelectAll(e.target.checked));
@@ -574,6 +758,7 @@ class AdminInteractions {
         document.querySelectorAll('.tab-btn').forEach(btn => {
             btn.classList.toggle('active', btn.dataset.tab === tabName);
         });
+        this.tabStrip?.select(tabName);
 
         const panels = ['overview', 'extractions', 'dlq', 'users', 'storage', 'queue-trends', 'system-health', 'audit-log', 'extraction-analysis', 'ledger'];
         panels.forEach(name => {
@@ -605,6 +790,7 @@ class AdminInteractions {
     showLogin(reason = null) {
         const wasSignedIn = this.signedIn;
         this.signedIn = false;
+        this.setReadOnly(false);
         this.stopSessionWatch();
         this.stopAutoRefresh();
         this.stopLedgerRetries();
@@ -620,6 +806,11 @@ class AdminInteractions {
             reasonEl.dataset.reason = reason || '';
             reasonEl.style.display = message ? 'block' : 'none';
         }
+        if (SESSION_RETRY_REASONS.has(reason)) {
+            this.scheduleLoginRetry();
+        } else {
+            this.stopLoginRetry();
+        }
         if (wasSignedIn) {
             document.dispatchEvent(new CustomEvent('console:signed-out'));
         }
@@ -627,6 +818,8 @@ class AdminInteractions {
 
     showPanel(session) {
         this.signedIn = true;
+        this.stopLoginRetry();
+        this.applySessionState(session);
         this.state.ledgerLoaded = false;
         document.getElementById('login-view').style.display = 'none';
         document.getElementById('console-view').style.display = 'block';
@@ -716,8 +909,82 @@ class AdminInteractions {
         const generation = this.sessionGeneration;
         const result = await this.checkSession();
         if (!this.ownsSession(generation)) return result;
-        if (!result.ok) this.endSession(result.reason === 'missing' ? 'invalid' : result.reason);
+        if (result.ok) {
+            this.applySessionState(result.session);
+        } else {
+            this.endSession(result.reason === 'missing' ? 'invalid' : result.reason);
+        }
         return result;
+    }
+
+    // The login form shown after an outage asks again by itself, and opens the console as soon
+    // as the session is confirmed. One check at a time: the next is scheduled when this one ends.
+    scheduleLoginRetry() {
+        this.stopLoginRetry();
+        this.state.loginRetryTimer = setTimeout(() => this.retryResume(), LOGIN_RETRY_INTERVAL_MS);
+    }
+
+    stopLoginRetry() {
+        if (this.state.loginRetryTimer) clearTimeout(this.state.loginRetryTimer);
+        this.state.loginRetryTimer = null;
+    }
+
+    async retryResume() {
+        this.state.loginRetryTimer = null;
+        if (this.signedIn || this.signingOut) return;
+        const generation = this.sessionGeneration;
+        const result = await this.checkSession();
+        // A sign-in, sign-out, or another check that settled things meanwhile wins.
+        if (generation !== this.sessionGeneration || this.signedIn || this.signingOut) return;
+        if (result.ok) {
+            this.showPanel(result.session);
+        } else {
+            // Still out: the reason stays (and the retry with it). The cookie gone: the session ended.
+            this.endSession(result.reason === 'missing' ? 'invalid' : result.reason);
+        }
+    }
+
+    // A session the console holds over a catalog-api outage (`verified: false`) is read-only
+    // until `grace_until`: the views stay, a banner says why, and every action is disabled.
+    applySessionState(session) {
+        this.setReadOnly(session?.verified === false, session?.grace_until ?? null);
+    }
+
+    setReadOnly(readOnly, graceUntil = null) {
+        this.state.readOnly = readOnly;
+        const banner = document.getElementById('session-read-only-banner');
+        if (banner) banner.hidden = !readOnly;
+        const detail = document.getElementById('session-read-only-detail');
+        if (detail) detail.textContent = readOnly ? this.readOnlyDetail(graceUntil) : '';
+        document.getElementById('console-view')?.toggleAttribute('data-read-only', readOnly);
+        this.applyActionState();
+    }
+
+    readOnlyDetail(graceUntil) {
+        const until = Date.parse(graceUntil ?? '');
+        const time = Number.isFinite(until)
+            ? ` until ${new Date(until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+            : '';
+        return `Your session cannot be re-verified, so the console stays open read-only${time}: `
+            + 'every action is disabled, and views served by catalog-api cannot load. '
+            + 'Everything resumes by itself once catalog-api answers again.';
+    }
+
+    // Every action button is disabled while read-only, or while its own request is in flight;
+    // the DLQ rows also stay disabled while their queue is empty.
+    applyActionState() {
+        for (const button of document.querySelectorAll('[data-console-action]:not([data-dlq-action])')) {
+            button.disabled = this.readOnly || button.dataset.busy === '1';
+            button.title = this.readOnly ? READ_ONLY_ACTION_MESSAGE : '';
+        }
+        this.updateDlqDepths();
+    }
+
+    // True (and says so) when an action must not run because the console is read-only.
+    refuseWhileReadOnly() {
+        if (!this.readOnly) return false;
+        this.showToast(READ_ONLY_ACTION_MESSAGE, 'error');
+        return true;
     }
 
     async onSessionCheckRequested() {
@@ -781,6 +1048,7 @@ class AdminInteractions {
 
             if (response.ok) {
                 // The console set the session cookie; the body carries no bearer.
+                this.stopLoginRetry();
                 this.sessionGeneration += 1;
                 localStorage.removeItem(SIGNOUT_PENDING_KEY);
                 document.getElementById('login-password').value = '';
@@ -850,6 +1118,7 @@ class AdminExtractions extends AdminInteractions {
             if (extractions.length === 0) {
                 historyBody.replaceChildren();
                 emptyMsg.style.display = 'block';
+                this._setExtractionStatus('No runs');
                 return;
             }
 
@@ -902,17 +1171,19 @@ class AdminExtractions extends AdminInteractions {
 
             historyBody.replaceChildren(...rows);
 
-            const latest = extractions[0];
-            if (latest) {
-                const statusEl = document.getElementById('extraction-status');
-                if (statusEl) {
-                    statusEl.className = `text-[10px] px-2 py-0.5 rounded uppercase font-bold ${this._statusBadgeClass(latest.status)}`;
-                    statusEl.textContent = latest.status;
-                }
-            }
+            this._setExtractionStatus(extractions[0].status || 'unknown');
         } catch {
             // Silently fail — will retry on next auto-refresh
         }
+    }
+
+    // The Extraction Control badge reads "Unknown" (the markup's) until the run history answers;
+    // a failed read leaves it as it was rather than claiming the extractor is idle.
+    _setExtractionStatus(status) {
+        const statusEl = document.getElementById('extraction-status');
+        if (!statusEl) return;
+        statusEl.className = `text-[10px] px-2 py-0.5 rounded uppercase font-bold ${this._statusBadgeClass(status)}`;
+        statusEl.textContent = status;
     }
 
     // catalog-api's duration_seconds as "3h12m" (null while the run has not finished).
@@ -936,7 +1207,13 @@ class AdminExtractions extends AdminInteractions {
         const btnId = source === 'musicbrainz' ? 'trigger-musicbrainz-btn' : 'trigger-discogs-btn';
         const triggerBtn = document.getElementById(btnId);
         const spinner = document.getElementById('trigger-spinner');
+        if (this.refuseWhileReadOnly()) return;
+        const sourceLabel = source === 'musicbrainz' ? 'MusicBrainz' : 'Discogs';
+        if (!confirm(`Trigger the ${sourceLabel} extraction?\n\nThis starts a new ${sourceLabel} extraction run now. The extractor downloads and processes the full ${sourceLabel} data, which can take a long time.`)) {
+            return;
+        }
 
+        triggerBtn.dataset.busy = '1';
         triggerBtn.disabled = true;
         spinner.style.display = 'inline-block';
 
@@ -957,12 +1234,13 @@ class AdminExtractions extends AdminInteractions {
                 await this.loadExtractions();
             } else {
                 const err = await response.json().catch(() => ({}));
-                this.showToast(err.detail || `Failed to trigger ${source} extraction`, 'error');
+                this.showFailureToast(`Trigger of ${source} extraction`, err.detail, response.status);
             }
         } catch {
-            this.showToast('Connection error', 'error');
+            this.showFailureToast(`Trigger of ${source} extraction`, 'could not reach the console server');
         } finally {
-            triggerBtn.disabled = false;
+            delete triggerBtn.dataset.busy;
+            triggerBtn.disabled = this.readOnly;
             spinner.style.display = 'none';
         }
     }
@@ -970,23 +1248,72 @@ class AdminExtractions extends AdminInteractions {
 
 class AdminQueues extends AdminExtractions {
 
+    // A live reading arrived (or the board went stale or live again, or the session ended).
+    onReading(detail) {
+        this.state.dlqReading = detail && detail.reading ? detail.reading : null;
+        this.state.dlqReadingStale = Boolean(detail && detail.stale);
+        this.updateDlqDepths();
+    }
+
+    dlqItem(queue) {
+        return DLQ_ITEMS.find(item => item.queue === queue) || null;
+    }
+
+    // The queue's depth in the current reading, with that reading's time and whether it is still live.
+    dlqDepth(queue) {
+        const item = this.dlqItem(queue);
+        const reading = this.state.dlqReading;
+        const depth = item ? dlqDepthIn(reading, item.source, queue) : { kind: 'unreported' };
+        return { ...depth, stale: this.state.dlqReadingStale, at: reading?.timestamp ?? null };
+    }
+
+    // An empty queue has nothing to purge or replay. Only a live reading says it is empty: a stale
+    // one may predate messages that have since arrived, and an unknown depth is not zero.
+    dlqIsEmpty(depth) {
+        return depth.kind === 'count' && depth.messages === 0 && !depth.stale;
+    }
+
+    _dlqDepthText(depth) {
+        switch (depth.kind) {
+            case 'count': return depth.stale ? `${messageCount(depth.messages)} (not live)` : messageCount(depth.messages);
+            case 'unavailable': return 'unavailable';
+            case 'unreported': return 'not reported';
+            default: return 'no reading yet';
+        }
+    }
+
+    // The sentence each confirm dialog carries about how many messages the action will touch.
+    dlqDepthSentence(depth) {
+        switch (depth.kind) {
+            case 'count': {
+                const when = depth.at && !Number.isNaN(Date.parse(depth.at)) ? ` (${new Date(depth.at).toLocaleTimeString()})` : '';
+                const live = depth.stale ? ', which is not live: the count may have changed since' : '';
+                return `It held ${messageCount(depth.messages)} at the last reading${when}${live}.`;
+            }
+            case 'unavailable': return 'Its message count is unavailable: the last broker scrape failed.';
+            case 'unreported': return 'Its message count is unknown: the broker did not report this queue in the last reading.';
+            default: return 'Its message count is unknown: no reading has arrived yet.';
+        }
+    }
+
     renderDlqList() {
         const container = document.getElementById('dlq-list');
         if (!container) return;
 
         const items = DLQ_ITEMS.map(({ queue, service, type }) => {
             const row = document.createElement('div');
-            row.className = 'flex items-center justify-between py-3.5 border-b b-row';
+            row.className = 'flex flex-wrap items-center justify-between gap-2 py-3.5 border-b b-row';
+            row.dataset.dlqQueue = queue;
 
             const left = document.createElement('div');
-            left.className = 'flex items-center gap-3';
+            left.className = 'flex flex-wrap items-center gap-3 min-w-0';
 
             const icon = document.createElement('span');
             icon.className = 'material-symbols-outlined text-sm t-muted';
             icon.textContent = 'mail';
 
             const name = document.createElement('span');
-            name.className = 'text-xs mono t-mid';
+            name.className = 'text-xs mono t-mid break-all';
             name.textContent = queue;
 
             const serviceBadge = document.createElement('span');
@@ -999,8 +1326,14 @@ class AdminQueues extends AdminExtractions {
 
             left.append(icon, name, serviceBadge, typeBadge);
 
+            const depthEl = document.createElement('span');
+            depthEl.className = 'text-xs mono t-mid whitespace-nowrap';
+            depthEl.dataset.dlqDepth = '';
+
             const purgeBtn = document.createElement('button');
-            purgeBtn.className = 'text-[10px] px-3 py-1 rounded font-bold uppercase tracking-wider badge-error hover:opacity-80 transition-opacity flex items-center gap-1';
+            purgeBtn.className = `${DLQ_ACTION_BUTTON} badge-error`;
+            purgeBtn.dataset.dlqAction = 'purge';
+            purgeBtn.dataset.consoleAction = '';
             purgeBtn.addEventListener('click', () => this.purgeDlq(queue));
 
             const deleteIcon = document.createElement('span');
@@ -1011,7 +1344,9 @@ class AdminQueues extends AdminExtractions {
             purgeBtn.append(deleteIcon, document.createTextNode(' Purge'));
 
             const replayBtn = document.createElement('button');
-            replayBtn.className = 'text-[10px] px-3 py-1 rounded font-bold uppercase tracking-wider badge-running hover:opacity-80 transition-opacity flex items-center gap-1';
+            replayBtn.className = `${DLQ_ACTION_BUTTON} badge-running`;
+            replayBtn.dataset.dlqAction = 'replay';
+            replayBtn.dataset.consoleAction = '';
             replayBtn.addEventListener('click', () => this.replayDlq(queue));
 
             const replayIcon = document.createElement('span');
@@ -1022,18 +1357,48 @@ class AdminQueues extends AdminExtractions {
             replayBtn.append(replayIcon, document.createTextNode(' Replay'));
 
             const actions = document.createElement('div');
-            actions.className = 'flex items-center gap-2';
-            actions.append(replayBtn, purgeBtn);
+            actions.className = 'flex flex-wrap items-center gap-2 max-sm:gap-3';
+            actions.append(depthEl, replayBtn, purgeBtn);
 
             row.append(left, actions);
             return row;
         });
 
         container.replaceChildren(...items);
+        this.updateDlqDepths();
+    }
+
+    // Each row's depth from the current reading; both buttons are disabled while the queue is empty.
+    updateDlqDepths() {
+        const container = document.getElementById('dlq-list');
+        if (!container) return;
+        for (const row of container.querySelectorAll('[data-dlq-queue]')) {
+            const queue = row.dataset.dlqQueue;
+            const depth = this.dlqDepth(queue);
+            row.dataset.dlqDepthKind = depth.kind;
+            const depthEl = row.querySelector('[data-dlq-depth]');
+            if (depthEl) {
+                depthEl.textContent = this._dlqDepthText(depth);
+                depthEl.dataset.dlqDepth = depth.kind === 'count' ? String(depth.messages) : depth.kind;
+            }
+            const empty = this.dlqIsEmpty(depth);
+            for (const button of row.querySelectorAll('[data-dlq-action]')) {
+                button.disabled = empty || this.readOnly;
+                const verb = button.dataset.dlqAction === 'purge' ? 'purge' : 'replay';
+                button.title = this.readOnly ? READ_ONLY_ACTION_MESSAGE : (empty ? `${queue} is empty: nothing to ${verb}` : '');
+                button.setAttribute('aria-label', `${verb === 'purge' ? 'Purge' : 'Replay'} ${queue} (${this._dlqDepthText(depth)})`);
+            }
+        }
     }
 
     async purgeDlq(queue) {
-        if (!confirm(`Are you sure you want to purge ${queue}?\n\nThis will permanently delete all messages in this dead letter queue.`)) {
+        if (this.refuseWhileReadOnly()) return;
+        const depth = this.dlqDepth(queue);
+        if (this.dlqIsEmpty(depth)) {
+            this.showToast(`${queue} is empty: nothing to purge`, 'error');
+            return;
+        }
+        if (!confirm(`Purge ${queue}?\n\n${this.dlqDepthSentence(depth)}\n\nPurging permanently deletes every message in this dead letter queue. It cannot be undone.`)) {
             return;
         }
 
@@ -1048,15 +1413,22 @@ class AdminQueues extends AdminExtractions {
                 this.showToast(`Purged ${count} message(s) from ${queue}`, 'success');
             } else {
                 const err = await response.json().catch(() => ({}));
-                this.showToast(err.detail || `Failed to purge ${queue}`, 'error');
+                this.showFailureToast(`Purge of ${queue}`, err.detail, response.status);
             }
         } catch {
-            this.showToast('Connection error', 'error');
+            this.showFailureToast(`Purge of ${queue}`, 'could not reach the console server');
         }
+        this.refreshQueueCounts();
     }
 
     async replayDlq(queue) {
-        if (!confirm(`Replay ${queue}?\n\nThis moves the parked messages back to their work queue. Messages that cannot be republished stay in the dead letter queue.`)) {
+        if (this.refuseWhileReadOnly()) return;
+        const depth = this.dlqDepth(queue);
+        if (this.dlqIsEmpty(depth)) {
+            this.showToast(`${queue} is empty: nothing to replay`, 'error');
+            return;
+        }
+        if (!confirm(`Replay ${queue}?\n\n${this.dlqDepthSentence(depth)}\n\nReplay moves the parked messages back to their work queue, where the consumer processes them again. Messages that cannot be republished stay in the dead letter queue.`)) {
             return;
         }
 
@@ -1077,7 +1449,7 @@ class AdminQueues extends AdminExtractions {
             } else if (response.status === 404) {
                 this.showToast(`${queue} is not a known dead letter queue`, 'error');
             } else {
-                this.showToast(body.detail || `Failed to replay ${queue}`, 'error');
+                this.showFailureToast(`Replay of ${queue}`, body.detail, response.status);
             }
         } catch {
             this.showToast('Connection error', 'error');
@@ -1113,7 +1485,27 @@ class AdminQueues extends AdminExtractions {
     }
 }
 
+// The tables each tab fills from one upstream call: [body id, column count].
+const USER_TABLES = [['registrations-body', 3]];
+const STORAGE_TABLES = [['neo4j-nodes-body', 2], ['neo4j-rels-body', 2], ['postgres-tables-body', 4], ['valkey-keys-body', 2]];
+const LOAD_UNREACHABLE = 'could not reach the console server';
+
 class AdminServices extends AdminQueues {
+
+    // A failed read says what failed and by whom: the service name and status only, never the
+    // upstream body. Tables still on "Loading..." (or a notice from an earlier failed try) take
+    // the message; a table already holding data keeps it.
+    _failLoad(tables, errorEl, errorMsgEl, what, cause) {
+        const message = `${what} could not be loaded: ${cause}`;
+        this._showInlineError(errorEl, errorMsgEl, message);
+        for (const [id, columns] of tables) {
+            const tbody = document.getElementById(id);
+            if (!tbody) continue;
+            if (tbody.textContent.trim() !== 'Loading...' && tbody.dataset.loadFailed !== '1') continue;
+            tbody.replaceChildren(_emptyRow(columns, message));
+            tbody.dataset.loadFailed = '1';
+        }
+    }
 
     async fetchUserStats() {
         const loadingEl = document.getElementById('users-loading');
@@ -1125,12 +1517,12 @@ class AdminServices extends AdminQueues {
         try {
             const response = await this.authFetch('/admin/api/users/stats');
             if (!response.ok) {
-                const err = await response.json().catch(() => ({}));
-                this._showInlineError(errorEl, errorMsgEl, err.detail || `Error ${response.status}`);
+                this._failLoad(USER_TABLES, errorEl, errorMsgEl, 'User statistics', `catalog-api answered ${response.status}`);
                 return;
             }
 
             const data = await response.json();
+            for (const [id] of USER_TABLES) delete document.getElementById(id)?.dataset.loadFailed;
 
             this._setText('stat-total-users', data.total_users != null ? Number(data.total_users).toLocaleString() : '—');
             this._setText('stat-active-7d', data.active_7d != null ? Number(data.active_7d).toLocaleString() : '—');
@@ -1165,7 +1557,7 @@ class AdminServices extends AdminQueues {
                 }
             }
         } catch {
-            this._showInlineError(errorEl, errorMsgEl, 'Failed to load user stats');
+            this._failLoad(USER_TABLES, errorEl, errorMsgEl, 'User statistics', LOAD_UNREACHABLE);
         } finally {
             if (loadingEl) loadingEl.style.display = 'none';
         }
@@ -1205,17 +1597,17 @@ class AdminServices extends AdminQueues {
         try {
             const response = await this.authFetch('/admin/api/storage');
             if (!response.ok) {
-                const err = await response.json().catch(() => ({}));
-                this._showInlineError(errorEl, errorMsgEl, err.detail || `Error ${response.status}`);
+                this._failLoad(STORAGE_TABLES, errorEl, errorMsgEl, 'Storage utilization', `catalog-api answered ${response.status}`);
                 return;
             }
 
             const data = await response.json();
+            for (const [id] of STORAGE_TABLES) delete document.getElementById(id)?.dataset.loadFailed;
             this._renderNeo4j(data.neo4j || {});
             this._renderPostgres(data.postgresql || {});
             this._renderValkey(data.valkey || {});
         } catch {
-            this._showInlineError(errorEl, errorMsgEl, 'Failed to load storage data');
+            this._failLoad(STORAGE_TABLES, errorEl, errorMsgEl, 'Storage utilization', LOAD_UNREACHABLE);
         } finally {
             if (loadingEl) loadingEl.style.display = 'none';
         }
@@ -1375,7 +1767,11 @@ class AdminServices extends AdminQueues {
             badge.textContent = valkey.status || '—';
         }
 
-        if (valkey.status !== 'ok') return;
+        if (valkey.status !== 'ok') {
+            const keysBody = document.getElementById('valkey-keys-body');
+            if (keysBody) keysBody.replaceChildren(_emptyRow(2, valkey.status === 'error' ? 'Connection error' : 'No data'));
+            return;
+        }
 
         this._setText('valkey-mem-used', valkey.memory_used || '—');
         this._setText('valkey-mem-peak', valkey.memory_peak || '—');
@@ -1407,7 +1803,33 @@ class AdminServices extends AdminQueues {
 
 class AdminFeedback extends AdminServices {
 
-    showToast(message, type = 'success') {
+    /**
+     * Name what an upstream error means in plain words, keeping the raw text for an operator.
+     * Returns { cause, raw }: `cause` is a short phrase (or '' when the text is already readable
+     * and no plain name applies); `raw` is the upstream text, or '' when there is none.
+     */
+    explainFailure(detail, status) {
+        const raw = typeof detail === 'string' ? detail.trim() : '';
+        const text = raw.toLowerCase();
+        if (/nodename nor servname|name or service not known|temporary failure in name resolution|no address associated|getaddrinfo|host name not found/.test(text)) {
+            return { cause: 'host name not found', raw };
+        }
+        if (/refused/.test(text)) return { cause: 'connection refused', raw };
+        if (/timed out|timeout|no answer within/.test(text) || status === 504 || status === 408) {
+            return { cause: 'timed out', raw };
+        }
+        if (status === 404 && (!raw || text === 'not found')) return { cause: 'not found', raw };
+        if (raw) return { cause: raw, raw };
+        return { cause: status ? `server answered ${status}` : '', raw };
+    }
+
+    // "<what> failed" first, then the plain cause in smaller text; the raw upstream text is the tooltip.
+    showFailureToast(what, detail, status) {
+        const { cause, raw } = this.explainFailure(detail, status);
+        this.showToast(`${what} failed`, 'error', cause, raw && raw !== cause ? raw : '');
+    }
+
+    showToast(message, type = 'success', detail = '', rawDetail = '') {
         const toast = document.getElementById('toast');
         if (!toast) return;
 
@@ -1424,6 +1846,15 @@ class AdminFeedback extends AdminServices {
         }
 
         toast.textContent = message;
+        toast.title = rawDetail || '';
+        if (detail) {
+            const small = document.createElement('div');
+            small.className = 'toast-detail';
+            small.style.fontSize = '0.75rem';
+            small.style.fontWeight = '400';
+            small.textContent = detail;
+            toast.appendChild(small);
+        }
         toast.style.display = 'block';
 
         if (type === 'success') {
@@ -1511,34 +1942,24 @@ class AdminQueueHistory extends AdminFeedback {
         const queues = data.queues || [];
         const dlqs = data.dlq_summary || [];
 
-        const totalDepth = queues.reduce((sum, q) => {
-            const pts = q.data_points || [];
-            const latest = pts.length > 0 ? (pts[pts.length - 1].messages_ready || 0) : 0;
-            return sum + latest;
-        }, 0);
-        const depthSparkPoints = this._aggregateSparkline(queues, 'messages_ready');
+        // A queue with no reading is not an empty queue: each total is null when no series has a
+        // latest reading (history unavailable, or no points), so the tile says so instead of 0.
+        const totalDepth = this._sumLatest(queues, 'messages_ready');
+        const depthSparkPoints = totalDepth == null ? [] : this._aggregateSparkline(queues, 'messages_ready');
 
-        const dlqTotal = dlqs.reduce((sum, q) => {
-            const pts = q.data_points || [];
-            const latest = pts.length > 0 ? (pts[pts.length - 1].messages_ready || 0) : 0;
-            return sum + latest;
-        }, 0);
-        const dlqSparkPoints = this._aggregateSparkline(dlqs, 'messages_ready');
+        const dlqTotal = this._sumLatest(dlqs, 'messages_ready');
+        const dlqSparkPoints = dlqTotal == null ? [] : this._aggregateSparkline(dlqs, 'messages_ready');
 
         const avgPublish = this._avgLatest(queues, 'publish_rate');
         const avgAck = this._avgLatest(queues, 'ack_rate');
-        const totalConsumers = queues.reduce((sum, q) => {
-            const pts = q.data_points || [];
-            const latest = pts.length > 0 ? (pts[pts.length - 1].consumers || 0) : 0;
-            return sum + latest;
-        }, 0);
+        const totalConsumers = this._sumLatest(queues, 'consumers');
 
         const tiles = [
-            { label: 'Total Queue Depth', value: totalDepth.toLocaleString(), spark: depthSparkPoints, color: 'var(--series-1)' },
-            { label: 'DLQ Messages', value: dlqTotal.toLocaleString(), spark: dlqSparkPoints, color: 'var(--status-err)' },
+            { label: 'Total Queue Depth', value: totalDepth == null ? 'No data' : totalDepth.toLocaleString(), spark: depthSparkPoints, color: 'var(--series-1)' },
+            { label: 'DLQ Messages', value: dlqTotal == null ? 'No data' : dlqTotal.toLocaleString(), spark: dlqSparkPoints, color: 'var(--status-err)' },
             { label: 'Avg Publish Rate', value: avgPublish == null ? 'No rate data' : `${avgPublish.toFixed(1)}/s`, spark: null, color: null },
             { label: 'Avg Ack Rate', value: avgAck == null ? 'No rate data' : `${avgAck.toFixed(1)}/s`, spark: null, color: null },
-            { label: 'Active Consumers', value: totalConsumers.toLocaleString(), spark: null, color: null },
+            { label: 'Active Consumers', value: totalConsumers == null ? 'No data' : totalConsumers.toLocaleString(), spark: null, color: null },
         ];
 
         container.replaceChildren(...tiles.map(t => {
@@ -1585,7 +2006,7 @@ class AdminQueueHistory extends AdminFeedback {
             const pts = q.data_points || [];
             return {
                 label: _shortQueueName(q.queue_name || `Queue ${i + 1}`),
-                data: pts.map(p => ({ x: p.timestamp, y: p.messages_ready || 0 })),
+                data: pts.map(p => ({ x: p.timestamp, y: p.messages_ready ?? null })),
                 borderColor: seriesColor(i),
                 backgroundColor: seriesColor(i) + '20',
                 borderWidth: 2,
@@ -1668,15 +2089,15 @@ class AdminQueueHistory extends AdminFeedback {
             row.className = 'flex items-center justify-between';
 
             const pts = q.data_points || [];
-            const latest = pts.length > 0 ? (pts[pts.length - 1].messages_ready || 0) : 0;
+            const latest = this._sumLatest([q], 'messages_ready');
 
             const val = document.createElement('p');
             val.className = 'text-xl font-semibold mono t-high';
-            val.textContent = latest.toLocaleString();
+            val.textContent = latest == null ? '\u2014' : latest.toLocaleString();
 
             row.appendChild(val);
 
-            const sparkPts = pts.map(p => p.messages_ready || 0);
+            const sparkPts = pts.map(p => p.messages_ready).filter(v => v != null);
             if (sparkPts.length >= 2) {
                 const sparkDiv = document.createElement('div');
                 sparkDiv.appendChild(this._createSparklineSVGElement(sparkPts, 'var(--status-err)'));
@@ -1938,7 +2359,8 @@ class AdminServiceHealth extends AdminQueueHistory {
         else if (this.activeTab === 'system-health') this.fetchHealthHistory(this._getRange());
     }
 
-    // VictoriaMetrics is down: say so explicitly and drop stale panels. The live Overview does not depend on it.
+    // VictoriaMetrics is down: say so explicitly and replace stale panels with their no-data state (never zeros).
+    // The live Overview does not depend on it.
     _showHistoryUnavailable(kind, errorEl, errorMsgEl) {
         this._showInlineError(errorEl, errorMsgEl, 'History unavailable: the metrics store is not answering. Live data on Overview is unaffected.');
         if (kind === 'queue') {
@@ -1969,6 +2391,21 @@ class AdminServiceHealth extends AdminQueueHistory {
             result.push(sum);
         }
         return result;
+    }
+
+    _sumLatest(queues, field) {
+        // null when no queue has a reading, so a missing depth or consumer count shows as "no data" rather than 0
+        let sum = 0;
+        let count = 0;
+        for (const q of queues || []) {
+            const pts = q.data_points || [];
+            const latest = pts.length > 0 ? pts[pts.length - 1][field] : null;
+            if (latest != null) {
+                sum += latest;
+                count++;
+            }
+        }
+        return count > 0 ? sum : null;
     }
 
     _avgLatest(queues, field) {
@@ -2153,10 +2590,39 @@ class AdminContracts extends AdminServiceHealth {
         if (viewName === 'prompt') this._eaUpdatePromptCount();
     }
 
+    _eaShowError(message) {
+        this._showInlineError(document.getElementById('ea-error'), document.getElementById('ea-error-msg'), message);
+        this._setText('ea-refresh-label', 'Retry');
+    }
+
+    _eaClearError() {
+        const errorEl = document.getElementById('ea-error');
+        if (errorEl) errorEl.style.display = 'none';
+        this._setText('ea-refresh-label', 'Refresh');
+    }
+
+    // Refresh / Retry: with no version list yet (its load failed) ask for the list again, otherwise the report.
+    _eaRefresh() {
+        const sel = document.getElementById('ea-version-select');
+        if (!this._eaVersions || this._eaVersions.length === 0 || !sel || sel.value === '') {
+            return this.fetchExtractionAnalysisVersions();
+        }
+        return this._eaLoadReport();
+    }
+
+    async _eaFailureMessage(resp, fallback) {
+        const err = await resp.json().catch(() => ({}));
+        return err.detail || `${fallback} (error ${resp.status})`;
+    }
+
     async fetchExtractionAnalysisVersions() {
+        this._eaClearError();
         try {
             const resp = await this.authFetch('/admin/api/extraction-analysis/versions');
-            if (!resp.ok) return;
+            if (!resp.ok) {
+                this._eaShowError(await this._eaFailureMessage(resp, 'Failed to load versions'));
+                return;
+            }
             const data = await resp.json();
             this._eaVersions = data.versions || [];
             this._eaPopulateVersionSelects();
@@ -2169,7 +2635,7 @@ class AdminContracts extends AdminServiceHealth {
                 }
             }
         } catch {
-            // Silently fail — non-critical
+            this._eaShowError('Failed to load versions');
         }
     }
 
@@ -2213,6 +2679,7 @@ class AdminContracts extends AdminServiceHealth {
 
         // Reset parsing errors cache for new version
         this._eaParsingErrors = null;
+        this._eaClearError();
 
         const spinner = document.getElementById('ea-loading-spinner');
         if (spinner) spinner.style.display = '';
@@ -2225,7 +2692,9 @@ class AdminContracts extends AdminServiceHealth {
                 this.authFetch(`/admin/api/extraction-analysis/${encodeURIComponent(version)}/media-mapping-coverage`),
             ]);
 
-            if (summaryResp.ok) {
+            if (!summaryResp.ok) {
+                this._eaShowError(await this._eaFailureMessage(summaryResp, 'Failed to load the report'));
+            } else {
                 const summary = await summaryResp.json();
                 // Update source badge
                 const badge = document.getElementById('ea-source-badge');
@@ -2252,7 +2721,7 @@ class AdminContracts extends AdminServiceHealth {
                 this._eaRenderMediaMappingCoverage(null);
             }
         } catch {
-            // Coverage is optional; leave the existing view unchanged if it cannot load.
+            this._eaShowError('Failed to load the report');
         } finally {
             if (spinner) spinner.style.display = 'none';
         }
@@ -2862,6 +3331,7 @@ class AdminContracts extends AdminServiceHealth {
     }
 
     async _eaGeneratePrompt() {
+        if (this.refuseWhileReadOnly()) return;
         const sel = document.getElementById('ea-version-select');
         const version = sel ? sel.value : '';
         if (!version) { this.showToast('Select a version first', 'error'); return; }
@@ -2950,6 +3420,7 @@ class AdminContracts extends AdminServiceHealth {
     }
 
     async _eaGenerateAiPrompt() {
+        if (this.refuseWhileReadOnly()) return;
         const sel = document.getElementById('ea-version-select');
         const version = sel ? sel.value : '';
         if (!version) { this.showToast('Select a version first', 'error'); return; }
@@ -2960,7 +3431,10 @@ class AdminContracts extends AdminServiceHealth {
         const spinner = document.getElementById('ea-ai-spinner');
 
         if (textarea) textarea.value = 'Analyzing violations with AI — this may take a moment...';
-        if (aiBtn) aiBtn.disabled = true;
+        if (aiBtn) {
+            aiBtn.dataset.busy = '1';
+            aiBtn.disabled = true;
+        }
         if (spinner) spinner.style.display = '';
 
         try {
@@ -2987,7 +3461,10 @@ class AdminContracts extends AdminServiceHealth {
             if (textarea) textarea.value = 'Error: connection failed.';
             this.showToast('Connection error', 'error');
         } finally {
-            if (aiBtn) aiBtn.disabled = false;
+            if (aiBtn) {
+                delete aiBtn.dataset.busy;
+                aiBtn.disabled = this.readOnly;
+            }
             if (spinner) spinner.style.display = 'none';
         }
     }

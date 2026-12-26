@@ -94,7 +94,9 @@ export const ATTENTION_MARKUP = `
 <section id="attention-bar" hidden>
   <span id="attention-summary"></span><button id="attention-toggle" type="button" hidden>Hide</button>
   <p id="attention-note" hidden></p><ul id="attention-list"></ul>
+  <button id="attention-more" type="button" aria-expanded="false" hidden></button>
 </section>
+<p id="attention-announce" role="status"></p>
 <span id="operational-status-dot"></span><span id="operational-status-text"></span>`;
 
 /** The shell's platform health section, as index.html declares it. */
@@ -120,14 +122,17 @@ export const TOPOLOGY_MARKUP = `
 
 /**
  * A dashboard with the live-view side effects stubbed, an empty `#pipelines` container, the drawer,
- * and the topology dialog. `narrow` is a phone (stacked matrix), `wide` a desktop (topology control).
+ * and the topology dialog. `narrow` is a phone (stacked matrix), `tiny` a phone under 360 px (two
+ * consumers stack too), `wide` a desktop (topology control), `compact` a phone either way up (the
+ * attention bar starts collapsed).
  */
-export function makeDashboard({ narrow = false, wide = true } = {}) {
+export function makeDashboard({ narrow = false, tiny = false, wide = true, compact = false } = {}) {
     document.body.innerHTML = `${ATTENTION_MARKUP}<div id="pipelines"></div>${PLATFORM_MARKUP}${DRAWER_MARKUP}${TOPOLOGY_MARKUP}`;
     const Dashboard = loadDashboardClass();
     const dashboard = Object.create(Dashboard.prototype);
     Object.assign(dashboard, {
         narrowViewport: { matches: narrow },
+        tinyViewport: { matches: tiny },
         history: new Map(),
         healthKinds: {},
         drawerQueue: null,
@@ -135,6 +140,7 @@ export function makeDashboard({ narrow = false, wide = true } = {}) {
         topologyPipeline: null,
         topologyReturnFocus: null,
         wideViewport: { matches: wide },
+        compactViewport: { matches: compact },
         queuesUnavailable: {},
         activityLog: [],
         maxLogEntries: 100,
@@ -146,7 +152,9 @@ export function makeDashboard({ narrow = false, wide = true } = {}) {
         lastReading: null,
         alerts: null,
         attentionSeen: new Set(),
-        attentionCollapsed: false,
+        attentionItems: [],
+        attentionChoice: null,
+        attentionShowAll: false,
         linkBases: { grafana: null, traces: null },
         linkSets: new Map(),
         runs: {},

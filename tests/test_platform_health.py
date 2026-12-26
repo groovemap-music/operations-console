@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import socket
 import time
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -251,7 +252,8 @@ class TestEndpointRedaction:
         with caplog.at_level(logging.DEBUG):
             reading = await _check(_probe("postgres-exporter"), down)
         assert reading.state == "failed"
-        assert reading.error == "cannot connect to http://pg.lan:9187/ (refused)"
+        assert reading.error == "connection refused"
+        assert reading.error_detail == "cannot connect to http://pg.lan:9187/ (refused)"
         assert "s3cret" not in reading.model_dump_json()
         assert "s3cret" not in caplog.text
         assert "abc123" not in caplog.text
@@ -428,6 +430,37 @@ class TestChecks:
         assert (reading.status, reading.error, reading.last_seen) == ("unreachable", "connection refused", None)
 
     @pytest.mark.asyncio
+    async def test_a_resolver_failure_reads_as_host_name_not_found_with_the_raw_text_kept(self) -> None:
+        def unresolvable(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("[Errno 8] nodename nor servname provided, or not known", request=request)
+
+        reading = await _check(_probe("explore"), unresolvable)
+        assert (reading.status, reading.error) == ("unreachable", "host name not found")
+        assert reading.error_detail == "[Errno 8] nodename nor servname provided, or not known"
+
+    @pytest.mark.asyncio
+    async def test_the_resolver_error_type_is_recognised_through_the_wrapper(self) -> None:
+        def unresolvable(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("lookup failed", request=request) from socket.gaierror(8, "no such host")
+
+        assert (await _check(_probe("explore"), unresolvable)).error == "host name not found"
+
+    @pytest.mark.asyncio
+    async def test_a_refused_connection_and_a_timeout_are_named_in_plain_words(self) -> None:
+        def refused(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("[Errno 61] Connection refused", request=request) from ConnectionRefusedError(61, "Connection refused")
+
+        def slow(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectTimeout("handshake", request=request)
+
+        refused_reading = await _check(_probe("explore"), refused)
+        assert (refused_reading.error, refused_reading.error_detail) == ("connection refused", "[Errno 61] Connection refused")
+        assert (await _check(_probe("explore"), slow)).error == "timed out"
+
+    def test_text_that_names_no_known_cause_is_left_alone(self) -> None:
+        assert ph.plain_cause(RuntimeError("boom")) is None
+
+    @pytest.mark.asyncio
     async def test_the_valkey_exporter_is_healthy_only_while_it_sees_valkey(self) -> None:
         probe = _probe("valkey-exporter")
         up = await _check(probe, lambda _r: httpx.Response(200, text="# HELP\nredis_up 1\nredis_uptime_in_seconds 59\n"))
@@ -530,6 +563,10 @@ class TestConcurrency:
         assert elapsed < 0.4 * 2
 
 
+def _postgres_up() -> console.DatabaseInfo:
+    return console.DatabaseInfo(name="PostgreSQL", status="healthy", connection_count=1, size=None, error=None)
+
+
 class TestPipelineDown:
     @pytest.mark.asyncio
     async def test_a_pipeline_whose_services_are_all_unreachable_is_reported_as_down(self) -> None:
@@ -550,7 +587,8 @@ class TestPipelineDown:
             patch.object(app, "get_service_statuses", side_effect=statuses),
             patch.object(app, "get_queue_info", new_callable=AsyncMock, return_value=None),
             patch.object(app, "get_platform_health", new_callable=AsyncMock, return_value=[]),
-            patch.object(app, "get_database_info", new_callable=AsyncMock, return_value=[]),
+            patch.object(app, "read_postgres", new_callable=AsyncMock, return_value=_postgres_up()),
+            patch.object(app, "read_neo4j", new_callable=AsyncMock, return_value=None),
             patch.object(app, "get_job_status", new_callable=AsyncMock, return_value=[]),
         ):
             metrics = await app.collect_all_metrics()
@@ -577,7 +615,8 @@ class TestPipelineDown:
             patch.object(app, "get_service_statuses", new_callable=AsyncMock, return_value=[]),
             patch.object(app, "get_queue_info", new_callable=AsyncMock, return_value=[]),
             patch.object(app, "get_platform_health", new_callable=AsyncMock, return_value=probed),
-            patch.object(app, "get_database_info", new_callable=AsyncMock, return_value=databases),
+            patch.object(app, "read_postgres", new_callable=AsyncMock, return_value=databases[0]),
+            patch.object(app, "read_neo4j", new_callable=AsyncMock, return_value=databases[1]),
             patch.object(app, "get_job_status", new_callable=AsyncMock, return_value=[]),
         ):
             metrics = await app.collect_all_metrics()

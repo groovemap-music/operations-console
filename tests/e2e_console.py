@@ -45,6 +45,15 @@ def sign_in(page: Page, email: str = ADMIN_EMAIL) -> None:
     expect(page.locator("#console-view")).to_be_visible(timeout=10000)
 
 
+def open_attention(page: Page) -> None:
+    """Open the attention bar's list if it is collapsed, as it starts on a phone-sized viewport."""
+    toggle = page.locator("#attention-toggle")
+    expect(toggle).to_be_visible(timeout=10000)
+    if toggle.get_attribute("aria-expanded") == "false":
+        toggle.click()
+    expect(page.locator("#attention-list")).to_be_visible()
+
+
 def freeze_live_feed(page: Page) -> None:
     """Stop every live reading overwriting payloads a test injects: the socket's and the first HTTP one.
 

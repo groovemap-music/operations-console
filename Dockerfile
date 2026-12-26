@@ -18,7 +18,7 @@ RUN uv venv /app/.venv && \
 
 FROM ${PYTHON_IMAGE}
 ARG BUILD_DATE
-ARG BUILD_VERSION=0.1.0
+ARG VERSION=""
 ARG VCS_REF
 
 RUN case "${VCS_REF}" in *[!0-9a-f]*|"") exit 1 ;; esac && \
@@ -32,7 +32,7 @@ LABEL org.opencontainers.image.title="operations-console" \
       org.opencontainers.image.source="https://github.com/groovemap-music/operations-console" \
       org.opencontainers.image.vendor="GrooveMap" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \
-      org.opencontainers.image.version="${BUILD_VERSION}" \
+      org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${VCS_REF}" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.base.name="docker.io/library/python:3.14.7-slim"

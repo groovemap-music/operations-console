@@ -8,6 +8,10 @@ setup:
     uv sync --dev --frozen
     npm ci --ignore-scripts
 
+# Serve the console on http://localhost:8003 over fixture readings and a fake catalog-api, and print the fixture sign-in.
+dev *args: web-build
+    uv run python -m tests.dev_server {{args}}
+
 source-check:
     uvx --from ruff==0.16.6 ruff format --check .
     uvx --from ruff==0.16.6 ruff check .
@@ -96,7 +100,9 @@ build: web-build
 install-check: build
     bash scripts/install-check.sh
 
-license-check:
+# Checks the wheel for the current version, so it builds first: CI runs this as its own step,
+# and a dist/ left from an earlier version is stale.
+license-check: build
     uv run python scripts/check-license.py
     uv run pip-licenses --format=json | uv run python scripts/check_dependency_licenses.py
 

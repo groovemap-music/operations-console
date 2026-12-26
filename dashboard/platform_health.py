@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import socket
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from os import getenv
@@ -88,7 +89,8 @@ class PlatformService(BaseModel):
     group: str
     status: str
     last_seen: datetime | None
-    error: str | None
+    error: str | None  # the cause in plain words ("host name not found"), safe to show as is
+    error_detail: str | None = None  # the upstream text behind it, redacted, for an operator's tooltip
     source: str = SOURCE_PROBE
     mode: str = MODE_LOCAL
     state: str = ""
@@ -225,7 +227,45 @@ def build_probes(rabbitmq_prometheus_url: str) -> list[Probe]:
 _REDIS_UP = re.compile(r"^redis_up\s+(\S+)\s*$", re.MULTILINE)
 
 
-def _reading(probe: Probe, status: str, error: str | None = None) -> PlatformService:
+_RESOLVER_TEXT = (
+    "nodename nor servname",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "no address associated",
+    "getaddrinfo failed",
+)
+
+
+def plain_cause(error: BaseException | str) -> str | None:
+    """A resolver, refused-connection or timeout failure named in plain words, else None.
+
+    Looks at the exception chain (httpx wraps the socket error as ``__cause__``) and then at the text.
+    """
+    chain: list[BaseException] = []
+    current = error if isinstance(error, BaseException) else None
+    while current is not None and current not in chain:
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    for item in chain:
+        if isinstance(item, socket.gaierror):
+            return "host name not found"
+        if isinstance(item, ConnectionRefusedError):
+            return "connection refused"
+        if isinstance(item, TimeoutError | httpx.TimeoutException):
+            return "timed out"
+    text = (" ".join(str(item) for item in chain) if chain else str(error)).lower()
+    if any(marker in text for marker in _RESOLVER_TEXT):
+        return "host name not found"
+    if "refused" in text:
+        return "connection refused"
+    if "timed out" in text or "timeout" in text:
+        return "timed out"
+    return None
+
+
+def _reading(probe: Probe, status: str, error: str | None = None, raw: str | None = None) -> PlatformService:
+    """``error`` is what is shown; ``raw`` is the upstream text it summarises, kept apart and redacted."""
+    detail = redact_text(scrub(raw, probe.target)) if raw and raw != error else None
     seen = datetime.now(UTC) if status not in (UNREACHABLE, DISABLED, UNCONFIGURED) else None
     return PlatformService(
         name=probe.name,
@@ -233,6 +273,7 @@ def _reading(probe: Probe, status: str, error: str | None = None) -> PlatformSer
         status=status,
         last_seen=seen,
         error=redact_text(scrub(error, probe.target)) if error else error,
+        error_detail=detail,
         mode=probe.mode,
         endpoint=redact_url(probe.target) if probe.target else None,
     )
@@ -287,7 +328,8 @@ async def check_probe(client: httpx.AsyncClient, probe: Probe, timeout: float = 
             return _reading(probe, UNREACHABLE, f"no answer within {timeout:g}s")
         except Exception as error:
             poll.failed(error)
-            return _reading(probe, UNREACHABLE, str(error) or type(error).__name__)
+            raw = str(error) or type(error).__name__
+            return _reading(probe, UNREACHABLE, plain_cause(error) or raw, raw)
 
 
 async def poll_platform(
@@ -378,6 +420,11 @@ def embeddings_job(row: tuple[str, date, datetime] | None) -> JobStatus:
         last_run=computed_at,
         dump_id=dump_id,
     )
+
+
+def embeddings_silent(seconds: float) -> JobStatus:
+    """The embeddings record has been asked for and PostgreSQL has not answered yet."""
+    return JobStatus(name=EMBEDDINGS_JOB, monitored=False, detail=f"no answer from PostgreSQL for {seconds:.0f} s")
 
 
 def embeddings_unreadable() -> JobStatus:

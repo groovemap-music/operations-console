@@ -150,10 +150,10 @@ class TestQueuesEndpointServesLiveSnapshot:
     def _signed_in(self, fake_catalog: FakeCatalogApi) -> None:
         self.headers = _auth(fake_catalog)
 
-    def _get(self, snapshot: Any) -> Any:
+    def _get(self, snapshot: Any, collected: Any = None) -> Any:
         from unittest.mock import AsyncMock, Mock
 
-        fake = Mock(latest_metrics=snapshot, get_queue_info=AsyncMock())
+        fake = Mock(latest_metrics=snapshot, get_queue_info=AsyncMock(), collect_all_metrics=AsyncMock(return_value=collected))
         with patch("dashboard.dashboard.dashboard", fake):
             from dashboard.dashboard import app
 
@@ -179,7 +179,10 @@ class TestQueuesEndpointServesLiveSnapshot:
         response = self._get(snapshot)
 
         assert response.status_code == 200
-        assert response.json() == {"discogs": [queue.model_dump(mode="json")], "musicbrainz": None}
+        assert response.json() == {
+            "discogs": {"down": False, "queues_available": True, "queues": [queue.model_dump(mode="json")]},
+            "musicbrainz": {"down": False, "queues_available": False, "queues": None},
+        }
 
     def test_unknown_rates_are_null_and_computed_zero_stays_zero(self) -> None:
         from datetime import UTC, datetime
@@ -192,11 +195,21 @@ class TestQueuesEndpointServesLiveSnapshot:
             pipelines={"discogs": PipelineMetrics(services=[], queues=[unknown, idle])}, databases=[], timestamp=datetime.now(UTC)
         )
 
-        rows = self._get(snapshot).json()["discogs"]
+        rows = self._get(snapshot).json()["discogs"]["queues"]
 
         assert [(row["message_rate"], row["ack_rate"]) for row in rows] == [(None, None), (0.0, 0.0)]
 
-    def test_empty_before_the_first_poll(self) -> None:
-        response = self._get(None)
+    def test_before_the_first_poll_serves_a_snapshot_collected_now_as_metrics_does(self) -> None:
+        from datetime import UTC, datetime
 
-        assert response.json() == {}
+        from dashboard.dashboard import PipelineMetrics, SystemMetrics
+
+        collected = SystemMetrics(
+            pipelines={"discogs": PipelineMetrics(services=[], queues=[], queues_available=False, down=True)},
+            databases=[],
+            timestamp=datetime.now(UTC),
+        )
+
+        response = self._get(None, collected)
+
+        assert response.json() == {"discogs": {"down": True, "queues_available": False, "queues": None}}

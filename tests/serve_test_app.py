@@ -45,4 +45,4 @@ if __name__ == "__main__":
     port = int(sys.argv[2])
     threading.Thread(target=_exit_with_parent, args=(os.getppid(),), daemon=True).start()
     app = _stamped(getattr(importlib.import_module(module), factory)(), os.environ["E2E_RUN_TOKEN"])
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info", server_header=False)

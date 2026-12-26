@@ -33,7 +33,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.datastructures import MutableHeaders
 
+from dashboard import SERVICE_NAME, __version__
 from dashboard import telemetry as console_telemetry
 from dashboard.admin_proxy import configure as configure_admin_proxy
 from dashboard.admin_proxy import public_router as admin_public_router
@@ -47,11 +49,13 @@ from dashboard.history import router as history_router
 from dashboard.platform_health import (
     JOB_CACHE_SECONDS,
     LAST_EMBEDDINGS_LOAD_SQL,
+    PROBE_TIMEOUT_SECONDS,
     JobStatus,
     PlatformService,
     build_probes,
     datastore_services,
     embeddings_job,
+    embeddings_silent,
     embeddings_unreadable,
     poll_platform,
     unmonitored_jobs,
@@ -59,7 +63,9 @@ from dashboard.platform_health import (
 from dashboard.progress import configure as configure_progress
 from dashboard.progress import router as progress_router
 from dashboard.queue_metrics import RateTracker, parse_queue_samples, scrape_params
+from dashboard.readings import Reading, read_until
 from dashboard.session_auth import (
+    WS_CLOSE_POLICY_VIOLATION,
     WS_CLOSE_UNAUTHENTICATED,
     WS_CLOSE_UNAVAILABLE,
     WS_TICKET_SCOPE_KEY,
@@ -67,7 +73,9 @@ from dashboard.session_auth import (
     SessionRejected,
     cache_seconds_from_env,
     cookie_secure_from_env,
+    grace_seconds_from_env,
     install_ticket_redaction,
+    origin_matches_host,
     request_authorization,
     require_console_request,
     require_session,
@@ -168,13 +176,22 @@ class QueueInfo(BaseModel):
 
 
 class DatabaseInfo(BaseModel):
-    """Model for database information."""
+    """One datastore's reading.
+
+    A datastore that has not answered the console's read for longer than its deadline is
+    ``unhealthy`` with ``no_answer_seconds`` set, and keeps the figures of its last answer, read at
+    ``answered_at``. A fresh reading has ``no_answer_seconds`` None.
+    """
 
     name: str
     status: str
-    connection_count: int
+    # None when the datastore was not measured: it did not answer, or it does not report the figure
+    # (Neo4j). Never a stand-in 0 or 1, which would read as a real count.
+    connection_count: int | None
     size: str | None
     error: str | None
+    answered_at: datetime | None = None  # when the figures were read; None when the datastore never answered
+    no_answer_seconds: float | None = None  # how long the datastore has gone without answering; None when it just did
 
 
 class PipelineMetrics(BaseModel):
@@ -314,11 +331,43 @@ IDLE_POLL_SECONDS = 30.0
 VIEWER_GRACE_SECONDS = 30.0
 # Timeout of the one long-lived client shared by the service and RabbitMQ polls.
 HTTP_TIMEOUT_SECONDS = 5.0
+# Each source's own deadline, as a whole: a service or broker poll that has not answered by then is
+# reported as not answering, and a datastore read past it is published as "no answer for N s" with
+# its last figures carried forward. The same bound as the platform probes.
+COLLECTOR_TIMEOUT_SECONDS = PROBE_TIMEOUT_SECONDS
+# /health reports the console unhealthy (HTTP 503, which fails the container healthcheck) when no
+# collection cycle has completed for this long. Two idle intervals: an idle console with no viewer
+# still completes a cycle every IDLE_POLL_SECONDS.
+HEALTH_STALE_SECONDS = 2 * IDLE_POLL_SECONDS
 
 
 def _topology_pipelines() -> list[dict[str, Any]]:
     pipelines: list[dict[str, Any]] = build_topology(PIPELINE_CONFIGS)["pipelines"]
     return pipelines
+
+
+def _sample_time() -> float:
+    """When a queue sample was taken, in monotonic seconds: the clock the rates are computed against."""
+    return time.monotonic()
+
+
+def _reported_status(data: dict[str, Any]) -> tuple[str, str | None]:
+    """The status a health answer reports, and the error to show beside it.
+
+    A 200 is only proof the service answered, not that it is healthy: an answer with no status, or
+    one that is not a string, is ``unknown``.
+    """
+    status = data.get("status")
+    if isinstance(status, str) and status:
+        return status, None
+    return "unknown", "health answer has no status"
+
+
+def _database_size(raw_bytes: int | None) -> str | None:
+    """PostgreSQL's size as "2.00 GB" or "100 MB"; None when it was not measured."""
+    if raw_bytes is None:
+        return None
+    return f"{raw_bytes / 1024**3:,.2f} GB" if raw_bytes >= 1024**3 else f"{raw_bytes / 1024**2:,.0f} MB"
 
 
 def _type_list(value: Any) -> list[str] | None:
@@ -351,11 +400,23 @@ class DashboardApp:
         )
         self.neo4j_driver: AsyncResilientNeo4jDriver | None = None
         self.postgres_conn: AsyncResilientPostgreSQL | None = None
+        # Datastores whose last read succeeded: "connected" is logged on the transition, not per poll.
+        self._connected: set[str] = set()
         self.update_task: asyncio.Task | None = None
-        self._db_info_lock: asyncio.Lock | None = None
+        # One PostgreSQL connection serves both the datastore reading and the embeddings record.
+        self._postgres_lock: asyncio.Lock | None = None
         self._job_cache: tuple[float, list[JobStatus]] | None = None
         self._http: httpx.AsyncClient | None = None
         self._last_snapshot_read = float("-inf")
+        self.started_at = time.monotonic()
+        self.published_at: float | None = None
+        # Every source of the snapshot, read in the background (see dashboard.readings).
+        self._pipeline_readings = {name: Reading(f"pipeline:{name}", self._pipeline_reader(name)) for name in PIPELINE_CONFIGS}
+        # Each reads through the method at call time, so a subclass or a patched method is what runs.
+        self._platform_reading: Reading[list[PlatformService]] = Reading("platform", lambda: self.get_platform_health())
+        self._postgres_reading: Reading[DatabaseInfo] = Reading("postgres", lambda: self.read_postgres())
+        self._neo4j_reading: Reading[DatabaseInfo | None] = Reading("neo4j", lambda: self.read_neo4j())
+        self._jobs_reading: Reading[list[JobStatus]] = Reading("jobs", lambda: self.get_job_status())
 
     @property
     def websocket_connections(self) -> set[WebSocket]:
@@ -389,14 +450,40 @@ class DashboardApp:
         """Whether anyone is watching: an open WebSocket, or an HTTP read of the snapshot within the grace window."""
         return bool(self.websocket_connections) or time.monotonic() - self._last_snapshot_read < VIEWER_GRACE_SECONDS
 
-    async def _wait_for_next_cycle(self) -> None:
-        """Sleep until the next collection: one active tick with viewers, else the idle interval cut short by a viewer."""
+    async def _wait_for_next_cycle(self, elapsed: float = 0.0) -> None:
+        """Sleep until the next collection: one active tick with viewers, else the idle interval cut short by a viewer.
+
+        ``elapsed`` is how long the cycle just published took; the first tick is shortened by it, so
+        with a viewer a snapshot is published every ACTIVE_POLL_SECONDS from the start of the last.
+        """
         waited = 0.0
+        tick = max(ACTIVE_POLL_SECONDS - elapsed, 0.0)
         while True:
-            await asyncio.sleep(ACTIVE_POLL_SECONDS)
+            await asyncio.sleep(tick)
             waited += ACTIVE_POLL_SECONDS
+            tick = ACTIVE_POLL_SECONDS
             if self.has_viewers() or waited >= IDLE_POLL_SECONDS:
                 return
+
+    def last_cycle_age(self) -> float:
+        """Seconds since the last snapshot was published, or since startup when none has been yet."""
+        return time.monotonic() - (self.published_at if self.published_at is not None else self.started_at)
+
+    def publish(self, metrics: SystemMetrics) -> list[dict[str, Any]]:
+        """Make ``metrics`` the snapshot every reader sees, and return the events it raises."""
+        # Observing first, so the readings carry the queue conditions the detector decides.
+        events = self.events.observe(metrics)
+        self.latest_metrics = metrics
+        self.published_at = time.monotonic()
+        return events
+
+    def _note_reachable(self, datastore: str, reachable: bool) -> None:
+        """Log "connected" on the first successful read of ``datastore``, and again after a recovery."""
+        if not reachable:
+            self._connected.discard(datastore)
+        elif datastore not in self._connected:
+            self._connected.add(datastore)
+            logger.info("Connected to %s", datastore)
 
     async def startup(self) -> None:
         """Initialize connections on startup."""
@@ -407,7 +494,7 @@ class DashboardApp:
                 max_retries=5,
                 **neo4j_security_kwargs(),
             )
-            logger.info("🔗 Connected to Neo4j with resilient driver")
+            logger.info("🔗 Neo4j client created (not yet connected)")
 
             console_telemetry.register_neo4j_gauges(self.neo4j_driver)
 
@@ -423,7 +510,7 @@ class DashboardApp:
                 },
                 max_retries=5,
             )
-            logger.info("🐘 Connected to PostgreSQL with resilient connection")
+            logger.info("🐘 PostgreSQL client created (not yet connected)")
 
             self.update_task = asyncio.create_task(self.collect_metrics_loop())
             logger.info("📊 Started metrics collection")
@@ -439,6 +526,9 @@ class DashboardApp:
                 self.update_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await self.update_task
+
+            for reading in self._readings():
+                await reading.close()
 
             if self._http is not None:
                 await self._http.aclose()
@@ -464,9 +554,7 @@ class DashboardApp:
             loop_start = time.perf_counter()
             try:
                 metrics = await self.collect_all_metrics()
-                # Observing first, so the readings carry the queue conditions the detector decides.
-                events = self.events.observe(metrics)
-                self.latest_metrics = metrics
+                events = self.publish(metrics)
                 cycle_count += 1
 
                 # Broadcast to all connected websockets
@@ -488,7 +576,7 @@ class DashboardApp:
                     console_telemetry.POLL_TARGET_LOOP, console_telemetry.POLL_OUTCOME_SUCCESS, time.perf_counter() - loop_start
                 )
 
-                await self._wait_for_next_cycle()
+                await self._wait_for_next_cycle(time.perf_counter() - loop_start)
 
             except asyncio.CancelledError:
                 break
@@ -499,26 +587,99 @@ class DashboardApp:
                 logger.error(f"❌ Error collecting metrics: {e}")
                 await asyncio.sleep(5)
 
+    def _readings(self) -> list[Reading[Any]]:
+        return [*self._pipeline_readings.values(), self._platform_reading, self._postgres_reading, self._neo4j_reading, self._jobs_reading]
+
+    def _pipeline_reader(self, name: str) -> Any:
+        async def read() -> PipelineMetrics:
+            return await self._collect_pipeline(PIPELINE_CONFIGS[name])
+
+        return read
+
     async def collect_all_metrics(self) -> SystemMetrics:
         """Collect all system metrics: the pipelines, the platform services, the datastores, and the jobs.
 
-        Every source is read at once. A pipeline none of whose services answered is still reported,
+        Every source is read at once, in the background, and the snapshot is assembled by the end
+        of the live tick (``ACTIVE_POLL_SECONDS``) whatever any source does. A source that has not
+        answered by then is published with its last answer; one that has never answered is waited
+        for up to its own deadline (``COLLECTOR_TIMEOUT_SECONDS``), after which a datastore is
+        reported as not answering. A pipeline none of whose services answered is still reported,
         marked ``down``: it is down, not absent.
         """
-        names = list(PIPELINE_CONFIGS)
-        pipeline_readings, platform, databases, jobs = await asyncio.gather(
-            asyncio.gather(*(self._collect_pipeline(PIPELINE_CONFIGS[name]) for name in names)),
-            self.get_platform_health(),
-            self.get_database_info(),
-            self.get_job_status(),
-        )
+        readings = self._readings()
+        await read_until(readings, time.monotonic() + ACTIVE_POLL_SECONDS)
+        # A source that has never answered is waited for until its own deadline, once: after that
+        # it is reported as not answering, and later cycles keep the live tick.
+        first = {reading: COLLECTOR_TIMEOUT_SECONDS - reading.silent_for() for reading in readings if not reading.answered}
+        first = {reading: left for reading, left in first.items() if left > 0}
+        if first:
+            await read_until(first, time.monotonic() + max(first.values()))
+
+        databases = [
+            database
+            for database in (self._datastore_of(self._postgres_reading, "PostgreSQL"), self._datastore_of(self._neo4j_reading, "Neo4j"))
+            if database is not None
+        ]
+        platform = self._platform_reading.value or []
+        pipelines = {name: self._pipeline_of(reading, PIPELINE_CONFIGS[name]) for name, reading in self._pipeline_readings.items()}
         return SystemMetrics(
-            pipelines=dict(zip(names, pipeline_readings, strict=True)),
+            pipelines=pipelines,
             databases=databases,
             timestamp=datetime.now(UTC),
             platform=[*self._platform_with_datastores(platform, databases)],
-            jobs=jobs,
+            jobs=self._jobs_of(self._jobs_reading),
         )
+
+    @staticmethod
+    def _datastore_of(reading: Reading[Any], name: str) -> DatabaseInfo | None:
+        """A datastore's reading: its last answer, or, past its deadline without one, "no answer for N s".
+
+        The figures of the last answer are carried forward, so the board keeps the size it last
+        read, but the status is not: a datastore that does not answer is not healthy.
+        """
+        silent = reading.silent_for()
+        last: DatabaseInfo | None = reading.value
+        if reading.answered and silent < COLLECTOR_TIMEOUT_SECONDS:
+            return last
+        if reading.answered and last is None:
+            return None  # the source reports no such datastore (Neo4j without a driver)
+        healthy = last is not None and last.status == "healthy"
+        return DatabaseInfo(
+            name=last.name if last is not None else name,
+            status="unhealthy",
+            connection_count=last.connection_count if last is not None and healthy else None,
+            size=last.size if last is not None and healthy else None,
+            error=f"no answer for {silent:.0f} s",
+            answered_at=last.answered_at if last is not None else None,
+            no_answer_seconds=round(silent, 1),
+        )
+
+    @staticmethod
+    def _pipeline_of(reading: Reading[PipelineMetrics], config: dict) -> PipelineMetrics:
+        """A pipeline's last answer; one that has never answered is down, with every service not answering.
+
+        Every configured pipeline is in the snapshot, so no route reports a pipeline as absent
+        because its reading has not come back yet.
+        """
+        if reading.value is not None:
+            return reading.value
+        error = f"no answer for {reading.silent_for():.0f} s"
+        return PipelineMetrics(
+            services=[
+                ServiceStatus(name=name, status="unknown", last_seen=None, current_task=None, progress=None, error=error)
+                for name, _url in config["services"]
+            ],
+            queues=[],
+            queues_available=False,
+            down=True,
+        )
+
+    @staticmethod
+    def _jobs_of(reading: Reading[list[JobStatus]]) -> list[JobStatus]:
+        """The jobs' last answer; before the first, the embeddings record as not answering yet."""
+        if reading.answered and reading.value is not None:
+            return reading.value
+        return [*unmonitored_jobs(), embeddings_silent(reading.silent_for())]
 
     async def _collect_pipeline(self, config: dict) -> PipelineMetrics:
         services, queues = await asyncio.gather(self.get_service_statuses(config["services"]), self.get_queue_info(config["queue_prefix"]))
@@ -526,7 +687,8 @@ class DashboardApp:
             services=services,
             queues=queues or [],
             queues_available=queues is not None,
-            down=all(service.status == "unknown" for service in services),
+            # Down means no service answered: one that answered without a status is unknown, but it was seen.
+            down=all(service.status == "unknown" and service.last_seen is None for service in services),
         )
 
     @staticmethod
@@ -552,13 +714,16 @@ class DashboardApp:
         self._job_cache = (now, jobs)
         return jobs
 
+    def _postgres(self) -> asyncio.Lock:
+        if self._postgres_lock is None:
+            self._postgres_lock = asyncio.Lock()
+        return self._postgres_lock
+
     async def _embeddings_job(self) -> JobStatus:
-        if self._db_info_lock is None:
-            self._db_info_lock = asyncio.Lock()
         try:
             if self.postgres_conn is None:
                 return embeddings_unreadable()
-            async with self._db_info_lock:
+            async with self._postgres():
                 conn = await self.postgres_conn.get_connection()
                 async with conn.cursor() as cur:
                     await cur.execute(LAST_EMBEDDINGS_LOAD_SQL)
@@ -573,7 +738,7 @@ class DashboardApp:
     async def _poll_service(client: httpx.AsyncClient, name: str, url: str) -> ServiceStatus:
         with console_telemetry.poll_span(name) as poll:
             try:
-                response = await client.get(url)
+                response = await asyncio.wait_for(client.get(url), COLLECTOR_TIMEOUT_SECONDS)
                 if response.status_code != 200:
                     poll.failed()
                     return ServiceStatus(
@@ -586,17 +751,22 @@ class DashboardApp:
                     )
 
                 data = response.json()
+                status, error = _reported_status(data)
                 return ServiceStatus(
                     name=name,
-                    status=data.get("status", "healthy"),
+                    status=status,
                     last_seen=datetime.now(UTC),
                     current_task=data.get("current_task"),
                     progress=data.get("progress"),
-                    error=None,
+                    error=error,
                     extraction_progress=data.get("extraction_progress"),
                     last_extraction_time=data.get("last_extraction_time"),
                     awaiting_extraction_complete=_type_list(data.get("awaiting_extraction_complete")),
                 )
+            except TimeoutError as error:
+                poll.failed(error)
+                message = f"no answer within {COLLECTOR_TIMEOUT_SECONDS:g}s"
+                return ServiceStatus(name=name, status="unknown", last_seen=None, current_task=None, progress=None, error=message)
             except Exception as error:
                 poll.failed(error)
                 return ServiceStatus(name=name, status="unknown", last_seen=None, current_task=None, progress=None, error=str(error))
@@ -613,7 +783,10 @@ class DashboardApp:
         """
         with console_telemetry.poll_span(console_telemetry.POLL_TARGET_RABBITMQ) as poll:
             try:
-                response = await self.http.get(f"{self.config.rabbitmq_prometheus_url}/metrics/detailed", params=scrape_params(prefix))
+                response = await asyncio.wait_for(
+                    self.http.get(f"{self.config.rabbitmq_prometheus_url}/metrics/detailed", params=scrape_params(prefix)),
+                    COLLECTOR_TIMEOUT_SECONDS,
+                )
                 if response.status_code != 200:
                     poll.failed()
                     logger.warning(f"⚠️ RabbitMQ Prometheus endpoint returned status {response.status_code}. Queue metrics unavailable.")
@@ -623,12 +796,16 @@ class DashboardApp:
                 poll.failed(e)
                 logger.warning("⚠️ RabbitMQ Prometheus endpoint unreachable. Queue metrics unavailable.")
                 return None
+            except TimeoutError as e:
+                poll.failed(e)
+                logger.warning(f"⚠️ RabbitMQ Prometheus endpoint gave no answer within {COLLECTOR_TIMEOUT_SECONDS:g}s. Queue metrics unavailable.")
+                return None
             except Exception as e:
                 poll.failed(e)
                 logger.warning(f"⚠️ Error reading RabbitMQ queue metrics: {e}. Queue metrics unavailable.")
                 return None
 
-        rates = self._rate_trackers.setdefault(prefix, RateTracker()).update(samples, time.monotonic())
+        rates = self._rate_trackers.setdefault(prefix, RateTracker()).update(samples, _sample_time())
         return [
             QueueInfo(
                 name=queue,
@@ -643,18 +820,12 @@ class DashboardApp:
         ]
 
     async def get_database_info(self) -> list[DatabaseInfo]:
-        """Get database information."""
-        if self._db_info_lock is None:
-            self._db_info_lock = asyncio.Lock()
-        async with self._db_info_lock:
-            return await self._get_database_info_locked()
+        """Read both datastores at once, each on its own; a datastore the console has no client for is left out."""
+        postgres, neo4j = await asyncio.gather(self.read_postgres(), self.read_neo4j())
+        return [postgres] if neo4j is None else [postgres, neo4j]
 
-    async def _get_database_info_locked(self) -> list[DatabaseInfo]:
-        """Get database information (must be called under _db_info_lock)."""
-        databases = []
-
-        # Check PostgreSQL
-        conn = None
+    async def read_postgres(self) -> DatabaseInfo:
+        """Read PostgreSQL's connection count and size; any failure is an unhealthy reading with its error."""
         with console_telemetry.poll_span(console_telemetry.POLL_TARGET_POSTGRES) as poll:
             try:
                 if self.postgres_conn is None:
@@ -662,107 +833,93 @@ class DashboardApp:
                 # The resilient connection manages the single connection internally; it is
                 # never closed here. Autocommit is always True on pool connections, so
                 # rollback() is a no-op — omitted per the autocommit contract.
-                conn = await self.postgres_conn.get_connection()
-                async with conn.cursor() as cur:
-                    await cur.execute(
-                        "SELECT COUNT(*) FROM pg_stat_activity WHERE datname = %s",
-                        (self.config.postgres_database,),
-                    )
-                    result = await cur.fetchone()
-                    connection_count = result[0] if result else 0
+                async with self._postgres():
+                    conn = await self.postgres_conn.get_connection()
+                    async with conn.cursor() as cur:
+                        await cur.execute(
+                            "SELECT COUNT(*) FROM pg_stat_activity WHERE datname = %s",
+                            (self.config.postgres_database,),
+                        )
+                        result = await cur.fetchone()
+                        connection_count: int | None = result[0] if result else None
 
-                    await cur.execute(
-                        "SELECT pg_database_size(%s)",
-                        (self.config.postgres_database,),
-                    )
-                    result = await cur.fetchone()
-                    raw_bytes = result[0] if result else 0
-                    if raw_bytes >= 1024**3:
-                        gb = raw_bytes / 1024**3
-                        db_size = f"{gb:,.2f} GB"
-                    else:
-                        mb = raw_bytes / 1024**2
-                        db_size = f"{mb:,.0f} MB"
-
-                databases.append(
-                    DatabaseInfo(
-                        name="PostgreSQL",
-                        status="healthy",
-                        connection_count=connection_count,
-                        size=db_size,
-                        error=None,
-                    )
+                        await cur.execute(
+                            "SELECT pg_database_size(%s)",
+                            (self.config.postgres_database,),
+                        )
+                        result = await cur.fetchone()
+                        # pg_database_size is NULL for a database that does not exist: not measured, not 0 MB.
+                        raw_bytes: int | None = result[0] if result else None
+                db_size = _database_size(raw_bytes)
+                self._note_reachable("PostgreSQL", True)
+                return DatabaseInfo(
+                    name="PostgreSQL",
+                    status="healthy",
+                    connection_count=connection_count,
+                    size=db_size,
+                    error=None,
+                    answered_at=datetime.now(UTC),
                 )
             except Exception as e:
                 poll.failed(e)
-                databases.append(
-                    DatabaseInfo(
-                        name="PostgreSQL",
-                        status="unhealthy",
-                        connection_count=0,
-                        size=None,
-                        error=str(e),
-                    )
+                self._note_reachable("PostgreSQL", False)
+                return DatabaseInfo(
+                    name="PostgreSQL", status="unhealthy", connection_count=None, size=None, error=str(e), answered_at=datetime.now(UTC)
                 )
 
-        # Check Neo4j
-        if self.neo4j_driver:
-            with console_telemetry.poll_span(console_telemetry.POLL_TARGET_NEO4J) as poll:
-                try:
-                    async with self.neo4j_driver.session() as session:
-                        # Get database size — fall back to an "unknown" marker if APOC
-                        # is not installed. node_count/rel_count stay None (never a
-                        # fabricated 0) so a fully-populated graph can never render as
-                        # "0 nodes, 0 relationships" — a hard count for an unmeasured
-                        # quantity is indistinguishable from a genuinely empty graph
-                        # and misleads operators into thinking ingestion is broken
-                        # (retained APOC fallback regression).
-                        node_count: int | None
-                        rel_count: int | None
-                        try:
-                            result = await session.run("CALL apoc.meta.stats() YIELD nodeCount, relCount")
-                            stats = await result.single()
-                            node_count = stats["nodeCount"] if stats else None
-                            rel_count = stats["relCount"] if stats else None
-                        except Exception:
-                            # APOC not installed — avoid full graph scan which is too
-                            # expensive for the metrics loop on large datasets. The stats call
-                            # no longer doubles as the liveness check, so prove the server
-                            # answers with a trivial statement; if it is down this raises and
-                            # the reading is unhealthy, as before.
-                            node_count = None
-                            rel_count = None
-                            probe = await session.run("RETURN 1 AS up")
-                            await probe.consume()
+    async def read_neo4j(self) -> DatabaseInfo | None:
+        """Read Neo4j's graph size; any failure is an unhealthy reading with its error. None without a driver."""
+        if not self.neo4j_driver:
+            return None
+        with console_telemetry.poll_span(console_telemetry.POLL_TARGET_NEO4J) as poll:
+            try:
+                async with self.neo4j_driver.session() as session:
+                    # Get database size — fall back to an "unknown" marker if APOC
+                    # is not installed. node_count/rel_count stay None (never a
+                    # fabricated 0) so a fully-populated graph can never render as
+                    # "0 nodes, 0 relationships" — a hard count for an unmeasured
+                    # quantity is indistinguishable from a genuinely empty graph
+                    # and misleads operators into thinking ingestion is broken
+                    # (retained APOC fallback regression).
+                    node_count: int | None
+                    rel_count: int | None
+                    try:
+                        result = await session.run("CALL apoc.meta.stats() YIELD nodeCount, relCount")
+                        stats = await result.single()
+                        node_count = stats["nodeCount"] if stats else None
+                        rel_count = stats["relCount"] if stats else None
+                    except Exception:
+                        # APOC not installed — avoid full graph scan which is too
+                        # expensive for the metrics loop on large datasets. The stats call
+                        # no longer doubles as the liveness check, so prove the server
+                        # answers with a trivial statement; if it is down this raises and
+                        # the reading is unhealthy, as before.
+                        node_count = None
+                        rel_count = None
+                        probe = await session.run("RETURN 1 AS up")
+                        await probe.consume()
 
-                        size = (
-                            f"{node_count:,} nodes, {rel_count:,} relationships"
-                            if node_count is not None and rel_count is not None
-                            else "unknown (APOC unavailable)"
-                        )
-
-                    databases.append(
-                        DatabaseInfo(
-                            name="Neo4j",
-                            status="healthy",
-                            connection_count=1,  # Neo4j doesn't expose this easily
-                            size=size,
-                            error=None,
-                        )
-                    )
-                except Exception as e:
-                    poll.failed(e)
-                    databases.append(
-                        DatabaseInfo(
-                            name="Neo4j",
-                            status="unhealthy",
-                            connection_count=0,
-                            size=None,
-                            error=str(e),
-                        )
+                    size = (
+                        f"{node_count:,} nodes, {rel_count:,} relationships"
+                        if node_count is not None and rel_count is not None
+                        else "unknown (APOC unavailable)"
                     )
 
-        return databases
+                self._note_reachable("Neo4j", True)
+                return DatabaseInfo(
+                    name="Neo4j",
+                    status="healthy",
+                    # Not measured. dbms.listConnections() shows a non-admin role only its own
+                    # connection, so its count would be a fabricated 1; null renders as "—".
+                    connection_count=None,
+                    size=size,
+                    error=None,
+                    answered_at=datetime.now(UTC),
+                )
+            except Exception as e:
+                poll.failed(e)
+                self._note_reachable("Neo4j", False)
+                return DatabaseInfo(name="Neo4j", status="unhealthy", connection_count=None, size=None, error=str(e), answered_at=datetime.now(UTC))
 
     async def broadcast_metrics(self, metrics: SystemMetrics) -> None:
         """Broadcast metrics to all connected websockets."""
@@ -797,7 +954,7 @@ def _configure_logging() -> None:
     global _logging_configured
     if _logging_configured:
         return
-    setup_logging("dashboard", log_file=Path("/logs/dashboard.log"))
+    setup_logging(SERVICE_NAME, log_file=Path("/logs/dashboard.log"))
     _logging_configured = True
 
 
@@ -810,7 +967,7 @@ dashboard: DashboardApp | None = None
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     """Manage application lifecycle."""
     _configure_logging()
-    setup_telemetry("dashboard")
+    setup_telemetry(SERVICE_NAME, service_version=__version__)
     console_telemetry.redact_outbound_urls()
     instrument_fastapi_app(_app)
     instrument_httpx()
@@ -834,6 +991,37 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         shutdown_telemetry()
 
 
+# Content-Security-Policy for the console's own pages: one origin serves every script, style, font, image
+# and the live WebSocket, so nothing is allowed from elsewhere. Scripts are all static files (the theme
+# bootstrap is /theme.js), so there is no 'unsafe-inline' or 'unsafe-eval' for scripts. Styles keep
+# 'unsafe-inline' because the page carries style attributes and a <style> block, and the charts set
+# styles from script. `frame-ancestors 'none'` stops any site framing the console.
+CONTENT_SECURITY_POLICY = "; ".join(
+    (
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data:",
+        "font-src 'self'",
+        "connect-src 'self'",
+        "manifest-src 'self'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+    )
+)
+
+# Set on every HTTP response, pages, API, static files and errors alike. X-Frame-Options backs up
+# frame-ancestors for older browsers.
+SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
+
 class ConsoleApp(FastAPI):
     """FastAPI app that takes the WebSocket ticket out of the query string before anything reads it.
 
@@ -843,9 +1031,21 @@ class ConsoleApp(FastAPI):
     """
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        """Strip the ticket, then serve the request."""
+        """Strip the ticket, then serve the request with the security headers on every HTTP response."""
         take_ws_ticket(scope)
-        await super().__call__(scope, receive, send)
+        if scope["type"] != "http":
+            await super().__call__(scope, receive, send)
+            return
+
+        async def send_with_security_headers(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(raw=list(message.get("headers", [])))
+                for name, value in SECURITY_HEADERS.items():
+                    headers[name] = value
+                message = {**message, "headers": headers.raw}
+            await send(message)
+
+        await super().__call__(scope, receive, send_with_security_headers)
 
 
 install_ticket_redaction()
@@ -856,8 +1056,8 @@ app = ConsoleApp(
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
-    title="GrooveMap Dashboard",
-    version="0.1.0",
+    title="GrooveMap Operations Console",
+    version=__version__,
     license_info={"name": "GNU Affero General Public License v3 only", "identifier": "AGPL-3.0-only"},
     openapi_external_docs={"description": "Corresponding source for this console revision", "url": SOURCE_URL},
     default_response_class=JSONResponse,
@@ -882,62 +1082,100 @@ install_cors(app, _cors_origins)
 
 @app.get("/health")
 async def health_check() -> JSONResponse:
-    """Health check endpoint for Docker and monitoring."""
-    return JSONResponse(
-        content={
-            "status": "healthy",
-            "service": "dashboard",
-            "timestamp": datetime.now(UTC).isoformat(),
-            "uptime": "running",
-        }
-    )
+    """Health check endpoint for Docker and monitoring: is the live collection still publishing?
+
+    Reports the age of the last completed collection cycle (from startup until the first). Older
+    than ``HEALTH_STALE_SECONDS``, or with no collector running at all, the console is unhealthy
+    and answers 503, which fails the container healthcheck.
+    """
+    now = datetime.now(UTC)
+    if dashboard is None:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "service": SERVICE_NAME,
+                "version": __version__,
+                "timestamp": now.isoformat(),
+                "error": "the collector is not running",
+            },
+        )
+    age = dashboard.last_cycle_age()
+    healthy = age <= HEALTH_STALE_SECONDS
+    content: dict[str, Any] = {
+        "status": "healthy" if healthy else "unhealthy",
+        "service": SERVICE_NAME,
+        "version": __version__,
+        "timestamp": now.isoformat(),
+        "uptime_seconds": round(time.monotonic() - dashboard.started_at, 1),
+        "last_cycle_at": dashboard.latest_metrics.timestamp.isoformat() if dashboard.latest_metrics else None,
+        "last_cycle_age_seconds": round(age, 1),
+    }
+    if not healthy:
+        content["error"] = f"no collection cycle has completed for {age:.0f} s"
+    return JSONResponse(status_code=200 if healthy else 503, content=content)
+
+
+async def current_metrics() -> SystemMetrics | None:
+    """The snapshot every pipeline route serves: the live loop's latest, or one collected now before the first.
+
+    ``/api/metrics``, ``/api/services`` and ``/api/queues`` all read it, so they cannot disagree about
+    which pipelines exist or which are down. None when the console has no dashboard.
+    """
+    if not dashboard:
+        return None
+    dashboard.note_snapshot_read()
+    if dashboard.latest_metrics:
+        return dashboard.latest_metrics
+    return await dashboard.collect_all_metrics()
 
 
 @app.get("/api/metrics", dependencies=_SESSION_REQUIRED)
 async def get_metrics() -> JSONResponse:
     """Get current system metrics."""
-    if dashboard:
-        dashboard.note_snapshot_read()
-    if dashboard and dashboard.latest_metrics:
-        return JSONResponse(content=dashboard.latest_metrics.model_dump(mode="json"))
-    elif dashboard:
-        # Collect metrics on demand if not available
-        metrics = await dashboard.collect_all_metrics()
-        return JSONResponse(content=metrics.model_dump(mode="json"))
-    else:
-        return JSONResponse(content={})
+    metrics = await current_metrics()
+    return JSONResponse(content=metrics.model_dump(mode="json") if metrics else {})
 
 
 @app.get("/api/services", dependencies=_SESSION_REQUIRED)
 async def get_services() -> JSONResponse:
-    """Get service statuses grouped by pipeline."""
-    if not dashboard:
+    """Every pipeline's service statuses and ``down`` flag, from the same snapshot as ``/api/metrics``.
+
+    A pipeline none of whose services answered is listed with ``down: true``; its services carry
+    ``last_seen: null`` and the reason in ``error``, exactly as ``/api/metrics`` reports them.
+    """
+    metrics = await current_metrics()
+    if metrics is None:
         return JSONResponse(content={})
-    result = {}
-    for pipeline_name, config in PIPELINE_CONFIGS.items():
-        services = await dashboard.get_service_statuses(config["services"])
-        if any(s.status != "unknown" for s in services):
-            result[pipeline_name] = [s.model_dump(mode="json") for s in services]
-    return JSONResponse(content=result)
+    return JSONResponse(
+        content={
+            name: {"down": pipeline.down, "services": [s.model_dump(mode="json") for s in pipeline.services]}
+            for name, pipeline in metrics.pipelines.items()
+        }
+    )
 
 
 @app.get("/api/queues", dependencies=_SESSION_REQUIRED)
 async def get_queues() -> JSONResponse:
-    """Get queue information grouped by pipeline from the live loop's latest snapshot.
+    """Every pipeline's queues and ``down`` flag, from the same snapshot as ``/api/metrics``.
 
     Serving the snapshot (rather than scraping per request) keeps the rate window at the loop's
-    two-second poll. A pipeline whose scrape failed is null: unavailable, not an empty pipeline.
+    two-second poll. A pipeline whose scrape failed has ``queues_available: false`` and
+    ``queues: null``: unavailable, not an empty pipeline.
     """
-    if not dashboard or not dashboard.latest_metrics:
+    metrics = await current_metrics()
+    if metrics is None:
         return JSONResponse(content={})
-    dashboard.note_snapshot_read()
-    result: dict[str, list[dict[str, Any]] | None] = {}
-    for pipeline_name, pipeline in dashboard.latest_metrics.pipelines.items():
-        if not pipeline.queues_available:
-            result[pipeline_name] = None
-        elif pipeline.queues:
-            result[pipeline_name] = [q.model_dump(mode="json") for q in pipeline.queues]
-    return JSONResponse(content=result)
+    return JSONResponse(
+        content={
+            name: {
+                "down": pipeline.down,
+                "queues_available": pipeline.queues_available,
+                "queues": [q.model_dump(mode="json") for q in pipeline.queues] if pipeline.queues_available else None,
+            }
+            for name, pipeline in metrics.pipelines.items()
+        }
+    )
 
 
 @app.get("/api/queue-prefixes", dependencies=_SESSION_REQUIRED)
@@ -960,18 +1198,32 @@ async def get_topology() -> JSONResponse:
 
 @app.get("/api/databases", dependencies=_SESSION_REQUIRED)
 async def get_databases() -> JSONResponse:
-    """Get database information."""
-    if not dashboard:
+    """The datastore readings of the live loop's latest snapshot.
+
+    Served from the snapshot, never read per request, so a datastore that does not answer cannot
+    hold the request: its reading says how long it has gone without answering.
+    """
+    if not dashboard or not dashboard.latest_metrics:
         return JSONResponse(content=[])
-    databases = await dashboard.get_database_info()
-    return JSONResponse(content=[d.model_dump(mode="json") for d in databases])
+    dashboard.note_snapshot_read()
+    return JSONResponse(content=[d.model_dump(mode="json") for d in dashboard.latest_metrics.databases])
 
 
 @app.get("/api/session")
 async def get_session(session: AdminSession = Depends(require_session)) -> JSONResponse:
-    """Report the live admin session; the console shell polls this to notice expiry or revocation."""
+    """Report the live admin session; the console shell polls this to notice expiry or revocation.
+
+    ``verified`` is false while catalog-api cannot answer and the console is honouring a session
+    it confirmed moments ago; ``grace_until`` says until when the console stays open, read-only.
+    """
     return JSONResponse(
-        content={"admin_id": session.admin_id, "email": session.email, "expires_at": session.expires_at.isoformat()},
+        content={
+            "admin_id": session.admin_id,
+            "email": session.email,
+            "expires_at": session.expires_at.isoformat(),
+            "verified": not session.read_only,
+            "grace_until": session.grace_until.isoformat() if session.grace_until else None,
+        },
         headers={"Cache-Control": "no-store"},
     )
 
@@ -990,7 +1242,7 @@ async def issue_ws_ticket(request: Request) -> JSONResponse:
 
 def _ws_close_code(rejected: SessionRejected) -> int:
     """4401 when the session is missing or dead; 4503 when catalog-api could not answer."""
-    return WS_CLOSE_UNAVAILABLE if rejected.reason == "unavailable" else WS_CLOSE_UNAUTHENTICATED
+    return WS_CLOSE_UNAVAILABLE if rejected.reason in {"unavailable", "read-only"} else WS_CLOSE_UNAUTHENTICATED
 
 
 async def _discard_websocket(websocket: WebSocket) -> None:
@@ -1011,10 +1263,19 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     failure, which it cannot tell from a network drop. While open, the socket re-validates its
     session against catalog-api (again bypassing the cache) on a fixed 30-second schedule and at
     the session's expiry, and closes with 4401 as soon as catalog-api stops honouring it, or with
-    4503 when catalog-api cannot answer, so the browser backs off instead of signing out. The
+    4503 when catalog-api cannot answer, so the browser backs off instead of signing out. While
+    catalog-api cannot answer, a session it confirmed within the grace window keeps its feed
+    until the grace ends (the feed is read-only); only then does the socket close with 4503. The
     console never expects client frames; any that arrive are discarded and cannot postpone a
     re-check.
     """
+    origin = websocket.headers.get("origin")
+    if not origin_matches_host(origin, websocket.headers.get("host")):
+        # Refused before accept (a 403 handshake) and before the ticket is redeemed, so a page on
+        # another origin gets nothing and cannot spend the ticket. Only the origin is logged.
+        logger.warning("WebSocket refused: Origin %r does not match the Host", (origin or "")[:200])
+        await websocket.close(code=WS_CLOSE_POLICY_VIOLATION)
+        return
     grant = session_gate.tickets.redeem(websocket.scope.get(WS_TICKET_SCOPE_KEY))
     await websocket.accept()
     if grant is None:
@@ -1055,7 +1316,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         # queued cannot starve it either.
         next_check = time.monotonic() + _WS_SESSION_RECHECK_SECONDS
         while True:
-            if time.monotonic() >= next_check or session.seconds_left() <= 0:
+            if time.monotonic() >= next_check or session.usable_seconds() <= 0:
                 try:
                     session = await session_gate.validate_token(grant.token, fresh=True)
                 except SessionRejected as rejected:
@@ -1063,7 +1324,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     await websocket.close(code=_ws_close_code(rejected))
                     return
                 next_check = time.monotonic() + _WS_SESSION_RECHECK_SECONDS
-            wait = max(min(next_check - time.monotonic(), session.seconds_left()), 0.0)
+            wait = max(min(next_check - time.monotonic(), session.usable_seconds()), 0.0)
             try:
                 message = await asyncio.wait_for(websocket.receive(), timeout=wait)
             except TimeoutError:
@@ -1085,7 +1346,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 _admin_api_host = os.getenv("API_HOST", "api")
 _admin_api_port = int(os.getenv("API_PORT", "8004"))
 configure_admin_proxy(_admin_api_host, _admin_api_port)
-session_gate.configure(_admin_api_host, _admin_api_port, cache_seconds=cache_seconds_from_env(os.getenv("SESSION_CACHE_SECONDS")))
+session_gate.configure(
+    _admin_api_host,
+    _admin_api_port,
+    cache_seconds=cache_seconds_from_env(os.getenv("SESSION_CACHE_SECONDS")),
+    grace_seconds=grace_seconds_from_env(os.getenv("SESSION_GRACE_SECONDS")),
+)
 session_cookie.secure = cookie_secure_from_env(os.getenv("SESSION_COOKIE_SECURE"))
 # Login and logout are mounted without the console's gate: catalog-api validates both itself, and
 # logout must reach it even when the console cannot confirm the session. Every other admin route
@@ -1135,6 +1401,7 @@ def main() -> None:  # pragma: no cover
         host="0.0.0.0",  # noqa: S104  # nosec B104
         port=8003,
         reload=False,
+        server_header=False,
         log_level=os.getenv("LOG_LEVEL", "INFO").lower(),
     )
 

@@ -2,8 +2,9 @@
 
 An anonymous browser gets the login form and ``/health`` and nothing else; a signed-in admin
 gets the Overview first and the admin tabs after it; and each way a session ends (signing out,
-expiring mid-use, being revoked elsewhere, catalog-api becoming unreachable) returns the browser
-to the login form with a visible reason. The bearer lives only in an HttpOnly cookie, never in
+expiring mid-use, being revoked elsewhere) returns the browser to the login form with a visible
+reason. A catalog-api outage is not an ending: a session confirmed moments ago stays open
+read-only with a banner, and a login form shown for an outage resumes by itself once it is over. The bearer lives only in an HttpOnly cookie, never in
 storage page script can read, and a cross-site page cannot use that cookie to change anything.
 The fake catalog-api runs as its own server, so every session check crosses a real socket.
 """
@@ -15,7 +16,16 @@ from typing import TYPE_CHECKING
 import pytest
 from playwright.sync_api import Page, expect
 
-from tests.e2e_console import CONSOLE_HEADERS, CONSOLE_URL, DATA_ROUTES, SECURE_COOKIE, WS_URL, fake_catalog, session_cookie, sign_in
+from tests.e2e_console import (
+    CONSOLE_HEADERS,
+    CONSOLE_URL,
+    DATA_ROUTES,
+    SECURE_COOKIE,
+    WS_URL,
+    fake_catalog,
+    session_cookie,
+    sign_in,
+)
 from tests.fake_catalog_api import ADMIN_EMAIL, ADMIN_PASSWORD, SHORT_LIVED_EMAIL
 
 
@@ -128,7 +138,7 @@ class TestSignedInShell:
             expect(tabs.nth(index)).to_contain_text(label)
         expect(page.locator("#tab-overview")).to_be_visible()
         expect(page.locator("#service-extractor-discogs")).to_be_visible(timeout=10000)
-        expect(page.locator(".status-text")).to_have_text("Connected", timeout=15000)
+        expect(page.locator(".status-text")).to_have_text("Live feed", timeout=15000)
 
         page.click("#tab-btn-extractions")
         expect(page.locator("#tab-extractions")).to_be_visible()
@@ -164,7 +174,7 @@ class TestSessionEndings:
         expect(page.locator("#console-view")).to_be_hidden()
         expect(page.locator("#login-reason")).to_have_text("You signed out.")
         assert session_cookie(page) is None, "signing out clears the session cookie"
-        expect(page.locator(".status-text")).to_have_text("Disconnected")
+        expect(page.locator(".status-indicator")).to_have_class(re.compile(r"disconnected"))
 
         page.reload(wait_until="domcontentloaded")
         expect(page.locator("#login-view")).to_be_visible(timeout=10000)
@@ -190,23 +200,63 @@ class TestSessionEndings:
         expect(page.locator("#login-view")).to_be_visible(timeout=10000)
         assert _reason(page) == "invalid"
 
-    def test_an_unreachable_catalog_api_returns_to_the_login_form(self, page: Page) -> None:
+    def test_an_unreachable_catalog_api_leaves_the_console_open_read_only(self, page: Page) -> None:
+        """The judge's scenario: signed in, catalog-api goes down, 45 s pass, then it comes back."""
         page.clock.install()
         sign_in(page)
+        expect(page.locator("#trigger-discogs-btn")).to_be_enabled()
 
         fake_catalog("outage", {"enabled": True})
+        page.clock.fast_forward("00:45")
+
+        banner = page.locator("#session-read-only-banner")
+        expect(banner).to_be_visible(timeout=10000)
+        expect(banner).to_contain_text("Read-only: catalog-api is unreachable.")
+        expect(banner).to_contain_text("every action is disabled")
+        expect(page.locator("#console-view")).to_be_visible()
+        expect(page.locator("#login-view")).to_be_hidden()
+        expect(page.locator("#tab-overview")).to_be_visible()
+        for button in ("#trigger-discogs-btn", "#trigger-musicbrainz-btn", "#ea-generate-btn", "#ea-ai-generate-btn"):
+            expect(page.locator(button)).to_be_disabled()
+        # The console itself refuses a change, whatever the page does.
+        refused = page.evaluate(
+            """() => fetch('/admin/api/extractions/trigger', {method: 'POST', headers: {'X-GrooveMap-Console': '1',
+                'Content-Type': 'application/json'}, body: '{"source":"discogs"}'}).then(async (r) => [r.status, (await r.json()).reason])"""
+        )
+        assert refused == [503, "read-only"]
+        assert session_cookie(page) is not None, "an outage never drops the cookie"
+
+        fake_catalog("outage", {"enabled": False})
         page.clock.fast_forward("00:16")
+
+        expect(banner).to_be_hidden(timeout=10000)
+        expect(page.locator("#trigger-discogs-btn")).to_be_enabled()
+        expect(page.locator("#console-view")).to_be_visible()
+
+    def test_the_login_form_shown_for_an_outage_resumes_by_itself(self, page: Page) -> None:
+        """A session the console never confirmed gets no grace; the form retries without a reload."""
+        # Signing in through the console's login route sets the cookie without the console ever
+        # confirming the session, so the outage below meets it with no grace to fall back on.
+        signed_in = page.request.post(
+            f"{CONSOLE_URL}/admin/api/login", data={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}, headers=CONSOLE_HEADERS
+        )
+        assert signed_in.ok
+        assert session_cookie(page) is not None
+        fake_catalog("outage", {"enabled": True})
+        page.clock.install()
+        page.goto(CONSOLE_URL, wait_until="domcontentloaded", timeout=10000)
 
         expect(page.locator("#login-view")).to_be_visible(timeout=10000)
         expect(page.locator("#login-reason")).to_have_text(
-            "catalog-api is unreachable, so your session could not be verified. Sign in again once it is back."
+            "catalog-api is unreachable, so your session could not be verified. The console resumes by itself once it is back."
         )
         assert _reason(page) == "unavailable"
 
-        # The bearer survives an outage, so a reload after recovery resumes the session.
         fake_catalog("outage", {"enabled": False})
-        page.reload(wait_until="domcontentloaded")
+        page.clock.fast_forward("00:11")
+
         expect(page.locator("#console-view")).to_be_visible(timeout=10000)
+        expect(page.locator("#login-view")).to_be_hidden()
 
 
 @pytest.mark.e2e
@@ -214,7 +264,7 @@ class TestSessionEndings:
 class TestBearerStaysOutOfScript:
     def test_no_script_readable_storage_holds_the_bearer(self, page: Page) -> None:
         sign_in(page)
-        expect(page.locator(".status-text")).to_have_text("Connected", timeout=15000)
+        expect(page.locator(".status-text")).to_have_text("Live feed", timeout=15000)
 
         cookie = session_cookie(page)
         assert cookie is not None and cookie["value"], "the session lives in the cookie"

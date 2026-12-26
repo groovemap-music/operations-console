@@ -193,18 +193,130 @@ describe('the attention bar and the header status', () => {
         delete window.adminDashboard;
     });
 
-    it('collapses on request and re-opens when a new item appears', () => {
+    it('collapses on request and, on a desktop, re-opens when a new item appears', () => {
         run({ consumers: 0, condition: NO_CONSUMER }, () => ({}));
-        // makeDashboard skips the constructor, which wires the toggle.
-        document.getElementById('attention-toggle').addEventListener('click', () => {
-            dashboard.attentionCollapsed = !dashboard.attentionCollapsed;
-            dashboard.updateAttention();
-        });
-        document.getElementById('attention-toggle').click();
+        expect(document.getElementById('attention-list').hidden).toBe(false);
+        dashboard.toggleAttention();
         expect(document.getElementById('attention-list').hidden).toBe(true);
         expect(document.getElementById('attention-toggle').getAttribute('aria-expanded')).toBe('false');
+        expect(document.getElementById('attention-toggle').textContent).toBe('Show');
         run({ consumers: 0, condition: NO_CONSUMER }, () => ({ messages: 5 }));
         expect(document.getElementById('attention-list').hidden).toBe(false);
+        expect(document.getElementById('attention-toggle').textContent).toBe('Hide');
+    });
+
+    it('splits the summary so a phone can drop the warning count, and says so politely outside the bar', () => {
+        run({}, () => ({}), { services: [SERVICE('graphinator', 'unhealthy'), SERVICE('tableinator', 'unknown')] });
+        const summary = document.getElementById('attention-summary');
+        expect(summary.textContent).toBe('2 items need attention · 1 critical · 1 warning');
+        expect(summary.querySelector('.attention-summary-warn').textContent).toBe(' · 1 warning');
+        expect(summary.getAttribute('role')).toBeNull();
+        const announce = document.getElementById('attention-announce');
+        expect(announce.getAttribute('role')).toBe('status');
+        expect(announce.textContent).toBe('2 items need attention · 1 critical · 1 warning');
+        run({}, () => ({}), { services: [SERVICE('graphinator', 'unhealthy'), SERVICE('tableinator', 'unknown'), SERVICE('extractor-discogs', 'unhealthy')] });
+        expect(announce.textContent).toBe('New critical: Discogs: extractor-discogs is unhealthy. 3 items need attention · 2 critical · 1 warning');
+    });
+
+    describe('on a phone', () => {
+        const list = () => document.getElementById('attention-list');
+        const toggle = () => document.getElementById('attention-toggle');
+        const summary = () => document.getElementById('attention-summary').textContent;
+        const announce = () => document.getElementById('attention-announce').textContent;
+        const unhealthy = (...names) => ({ services: names.map(name => SERVICE(name, 'unhealthy')) });
+
+        beforeEach(() => {
+            sessionStorage.clear();
+            dashboard = makeDashboard({ compact: true });
+            dashboard.renderTopology({ pipelines: [discogs()], datastores: DATASTORES });
+        });
+
+        it('starts collapsed to its summary, and opens on request', () => {
+            run({}, () => ({}), unhealthy('graphinator'));
+            expect(bar().hidden).toBe(false);
+            expect(list().hidden).toBe(true);
+            expect(toggle().hidden).toBe(false);
+            expect(toggle().getAttribute('aria-expanded')).toBe('false');
+            expect(summary()).toBe('1 item needs attention · 1 critical · 0 warning');
+            dashboard.toggleAttention();
+            expect(list().hidden).toBe(false);
+            expect(toggle().getAttribute('aria-expanded')).toBe('true');
+        });
+
+        it('does not re-open for a new item, but updates the count and announces it', () => {
+            run({}, () => ({}), unhealthy('graphinator'));
+            run({}, () => ({}), unhealthy('graphinator', 'tableinator'));
+            expect(list().hidden).toBe(true);
+            expect(summary()).toBe('2 items need attention · 2 critical · 0 warning');
+            expect(announce()).toBe('New critical: Discogs: tableinator is unhealthy. 2 items need attention · 2 critical · 0 warning');
+        });
+
+        it('keeps a bar the operator collapsed collapsed when a new item appears, and remembers it for the session', () => {
+            run({}, () => ({}), unhealthy('graphinator'));
+            dashboard.toggleAttention();
+            expect(list().hidden).toBe(false);
+            dashboard.toggleAttention();
+            expect(sessionStorage.getItem('console_attention_choice')).toBe('collapsed');
+            run({}, () => ({}), unhealthy('graphinator', 'tableinator', 'extractor-discogs'));
+            expect(list().hidden).toBe(true);
+            expect(announce()).toBe('2 new items. 3 items need attention · 3 critical · 0 warning');
+            // A reload in the same browser session starts from the same choice.
+            expect(dashboard._loadAttentionChoice()).toBe('collapsed');
+        });
+
+        it('keeps a bar the operator opened open after a reload in the same session', () => {
+            sessionStorage.setItem('console_attention_choice', 'expanded');
+            dashboard.attentionChoice = dashboard._loadAttentionChoice();
+            run({}, () => ({}), unhealthy('graphinator'));
+            expect(list().hidden).toBe(false);
+        });
+
+        it('ignores a stored choice it does not know', () => {
+            sessionStorage.setItem('console_attention_choice', 'sideways');
+            expect(dashboard._loadAttentionChoice()).toBeNull();
+        });
+    });
+
+    describe('"N more" under a capped list', () => {
+        const more = () => document.getElementById('attention-more');
+        const box = (top, bottom) => ({ top, bottom, height: bottom - top });
+
+        it('counts the items that end below the list\'s visible bottom', () => {
+            const Attention = loadAttention();
+            const rows = Array.from({ length: 17 }, (_, i) => box(100 + i * 30, 128 + i * 30));
+            expect(Attention.countPast(box(100, 370), rows)).toBe(8);
+            expect(Attention.countPast(box(100, 700), rows)).toBe(0);
+            // Not laid out (a hidden list, or jsdom): nothing to count.
+            expect(Attention.countPast(box(0, 0), rows)).toBe(0);
+        });
+
+        it('says how many are cut off, lifts the cap on request, and puts it back', () => {
+            run({}, () => ({}), { services: Array.from({ length: 17 }, (_, i) => SERVICE(`svc-${i}`, 'unhealthy')) });
+            const list = document.getElementById('attention-list');
+            // jsdom lays nothing out: give the list a 270 px window over 30 px rows.
+            list.getBoundingClientRect = () => box(100, 370);
+            [...list.children].forEach((li, i) => { li.getBoundingClientRect = () => box(100 + i * 30, 128 + i * 30); });
+            dashboard._updateAttentionMore();
+            expect(more().hidden).toBe(false);
+            expect(more().textContent).toBe('8 more');
+            expect(more().getAttribute('aria-label')).toBe('8 more: show all 17 items');
+            dashboard.toggleAttentionAll();
+            expect(list.hasAttribute('data-show-all')).toBe(true);
+            expect(more().textContent).toBe('Show fewer');
+            expect(more().getAttribute('aria-expanded')).toBe('true');
+            dashboard.toggleAttentionAll();
+            expect(list.hasAttribute('data-show-all')).toBe(false);
+            // Collapsing the bar hides the cue and drops the lifted cap.
+            dashboard.toggleAttentionAll();
+            dashboard.toggleAttention();
+            expect(more().hidden).toBe(true);
+            expect(dashboard.attentionShowAll).toBe(false);
+        });
+
+        it('stays hidden when every item shows', () => {
+            run({}, () => ({}), { services: [SERVICE('graphinator', 'unhealthy')] });
+            expect(more().hidden).toBe(true);
+        });
     });
 
     describe('Grafana alerts', () => {

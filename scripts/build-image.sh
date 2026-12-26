@@ -11,7 +11,7 @@ if [[ ! "${vcs_ref}" =~ ^[0-9a-f]{40}$ ]]; then
 fi
 
 build_date="$(git -C "${repo_root}" show -s --format=%cI "${vcs_ref}")"
-build_version="$(uv version --short)"
+build_version="v$(uv version --short)"
 docker_config="$(mktemp -d)"
 trap 'rm -rf "${docker_config}"' EXIT
 # The isolated config holds no credentials. Docker looks for CLI plugins (buildx, compose) in
@@ -26,7 +26,7 @@ docker_host="$(docker context inspect "${active_context}" --format '{{.Endpoints
 
 DOCKER_HOST="${docker_host}" docker --config "${docker_config}" buildx build --load \
   --build-arg "BUILD_DATE=${build_date}" \
-  --build-arg "BUILD_VERSION=${build_version}" \
+  --build-arg "VERSION=${build_version}" \
   --build-arg "VCS_REF=${vcs_ref}" \
   --tag operations-console:local \
   .
