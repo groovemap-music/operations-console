@@ -41,12 +41,12 @@ dependency is distributed.
 
 The direct, build-only JavaScript dependencies are `@tailwindcss/cli` 4.3.5,
 `@tailwindcss/forms` 0.5.11, `@fontsource/jura` 5.3.1 (`OFL-1.1`, see
-below), `@vitest/coverage-v8` 5.1.2, `jsdom` 31.2.0,
+below), `@vitest/coverage-v8` 5.1.2, `jsdom` 31.3.0,
 and `vitest` 5.1.2. Each declares the `MIT` license. The packages whose files
 the console page loads, `chart.js` 4.6.3, `luxon` 3.7.2,
-`chartjs-adapter-luxon` 1.3.1 (`MIT`), `@fontsource-variable/inter` 5.3.1,
+`chartjs-adapter-luxon` 1.3.1 (`MIT`), `@fontsource-variable/inter` 5.3.2,
 `@fontsource-variable/jetbrains-mono` 5.3.1 and
-`@fontsource/material-symbols-outlined` 5.3.12 (`OFL-1.1`), are also locked
+`@fontsource/material-symbols-outlined` 5.3.13 (`OFL-1.1`), are also locked
 there and are shipped as described under "Vendored browser libraries and fonts". The browser-coverage
 pipeline directly uses `istanbul-lib-coverage` 3.2.2,
 `istanbul-lib-instrument` 6.0.3, `istanbul-lib-report` 3.0.1, and
