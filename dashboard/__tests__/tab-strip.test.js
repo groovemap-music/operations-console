@@ -139,6 +139,55 @@ describe('the console tab bar', () => {
         expect(prev().hidden).toBe(true);
     });
 
+    const narrow = () => {
+        // The page's scrollbar appears and takes 6 px from the bar; its end moves 6 px further on.
+        const at = bar.scrollLeft;
+        layOut(bar, { clientWidth: 384, scrollWidth: 1200 });
+        bar.scrollLeft = at;
+    };
+
+    it('keeps the chosen tab in view when the bar narrows after it was revealed', () => {
+        app.switchTab('ledger');
+        expect(bar.scrollLeft).toBe(1200 - 390);
+        narrow();
+        app.tabStrip.resized();
+        expect(bar.scrollLeft).toBe(1200 - 384);
+        expect(next().hidden).toBe(true);
+    });
+
+    it('does not pull the bar back when the user had scrolled away from the chosen tab', () => {
+        app.switchTab('ledger');
+        bar.scrollLeft = 0;
+        bar.dispatchEvent(new Event('scroll'));
+        narrow();
+        app.tabStrip.resized();
+        expect(bar.scrollLeft).toBe(0);
+        expect(prev().hidden).toBe(true);
+        expect(next().hidden).toBe(false);
+    });
+
+    it('keeps a focused tab other than the chosen one in view', () => {
+        app.switchTab('overview');
+        tab('extraction-analysis').focus();
+        // Scrolled to the end, away from the chosen Overview, with the focused tab in view.
+        bar.scrollLeft = 1200 - 390;
+        bar.dispatchEvent(new Event('scroll'));
+        expect(app.tabStrip.following).toBe(true);
+        narrow();
+        app.tabStrip.resized();
+        expect(bar.scrollLeft).toBeGreaterThan(0);
+        expect(app.tabStrip.isClear(tab('extraction-analysis'))).toBe(true);
+    });
+
+    it('does not re-enter when revealing causes a resize', () => {
+        app.switchTab('ledger');
+        const strip = app.tabStrip;
+        const reveal = vi.spyOn(strip, 'reveal').mockImplementation(() => strip.resized());
+        narrow();
+        strip.resized();
+        expect(reveal).toHaveBeenCalledTimes(1);
+    });
+
     it('moves along the tablist with the arrow keys, wrapping, and jumps with Home and End', () => {
         key(tab('overview'), 'ArrowRight');
         expect(app.switchTab).toHaveBeenLastCalledWith('extractions');

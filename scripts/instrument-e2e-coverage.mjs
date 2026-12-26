@@ -18,6 +18,10 @@ try {
     const instrumenter = createInstrumenter({
       compact: false,
       esModules: false,
+      // The console's Content-Security-Policy has no 'unsafe-eval': the default way of finding the global
+      // object, new Function("return this"), would be blocked and stop the page's scripts.
+      coverageGlobalScope: "globalThis",
+      coverageGlobalScopeFunc: false,
       produceSourceMap: false,
     });
     writeFileSync(source, instrumenter.instrumentSync(readFileSync(source, "utf8"), relativePath));

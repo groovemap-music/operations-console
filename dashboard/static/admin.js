@@ -359,13 +359,17 @@ class TabStrip {
         this.next = strip?.querySelector('[data-tab-scroll="next"]') || null;
         this.prev?.addEventListener('click', () => this.page(-1));
         this.next?.addEventListener('click', () => this.page(1));
-        bar.addEventListener('scroll', () => this.update(), { passive: true });
+        // Whether the tab to keep in view is wholly in view and clear of the cues: kept up to date on
+        // every scroll, so a resize can tell a bar the user scrolled away from from one that was following.
+        this.following = true;
+        this.resizing = false;
+        bar.addEventListener('scroll', () => { this.following = this.isClear(this.watched()); this.update(); }, { passive: true });
         bar.addEventListener('keydown', (event) => this.onKeydown(event));
-        window.addEventListener('resize', () => this.update());
+        window.addEventListener('resize', () => this.resized());
         // The bar's own box, and each tab's: a label can widen (the web fonts arriving, a zoom) while
-        // the bar keeps its size.
+        // the bar keeps its size, and the bar narrows when the page's scrollbar appears.
         if (typeof ResizeObserver === 'function') {
-            const observer = new ResizeObserver(() => this.update());
+            const observer = new ResizeObserver(() => this.resized());
             for (const el of [bar, ...this.tabs()]) observer.observe(el);
         }
         document.fonts?.ready?.then(() => this.update());
@@ -374,6 +378,38 @@ class TabStrip {
 
     tabs() {
         return [...this.bar.querySelectorAll('[role="tab"]')];
+    }
+
+    // The tab to keep in view: the focused one (keyboard focus never leaves the viewport), else the chosen one.
+    watched() {
+        const focused = document.activeElement?.closest?.('[role="tab"]');
+        if (focused && this.bar.contains(focused)) return focused;
+        return this.bar.querySelector('[role="tab"][aria-selected="true"]');
+    }
+
+    // Is `tab` wholly inside the bar? (No cue margin: at either end of the scroll the cue is hidden,
+    // and a tab beside that end is as far in as it can be.)
+    isClear(tab) {
+        if (!tab) return true;
+        const bar = this.bar.getBoundingClientRect();
+        const item = tab.getBoundingClientRect();
+        return item.left >= bar.left - 1 && item.right <= bar.right + 1;
+    }
+
+    // The bar or a tab changed size (a label widening, the page's scrollbar narrowing the bar). If the
+    // watched tab was in view before, keep it there; if the user had scrolled to look at other tabs,
+    // leave the scroll alone and only refresh the cues. Revealing scrolls the bar and never resizes it,
+    // and the guard stops a resize it did cause from re-entering.
+    resized() {
+        if (this.resizing) return;
+        this.resizing = true;
+        try {
+            const tab = this.watched();
+            if (tab && this.following) this.reveal(tab);
+            else this.update();
+        } finally {
+            this.resizing = false;
+        }
     }
 
     // Show the cue on each clipped edge, and only there.
@@ -410,6 +446,7 @@ class TabStrip {
             scrollLeft: this.bar.scrollLeft, bar: this.bar.getBoundingClientRect(), item: tab.getBoundingClientRect(),
         });
         if (offset !== this.bar.scrollLeft) this.bar.scrollLeft = offset;
+        this.following = true;
         this.update();
     }
 
