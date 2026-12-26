@@ -78,6 +78,12 @@ def open_tab(page: Page, tab: str) -> None:
     )
 
 
+# Playwright reports a box's size as the difference of two float coordinates, so a true 44 px box
+# can read 43.99976 (Firefox, rows far down the page). The page's own height is exactly 44 px
+# (getBoundingClientRect and computed style agree), so allow for float rounding only: 0.01 px.
+TOUCH_TARGET_ROUNDING = 0.01
+
+
 def box(page: Page, selector: str) -> dict[str, float]:
     found = page.locator(selector).bounding_box()
     assert found is not None, selector
@@ -118,8 +124,8 @@ class TestPhoneLayout:
             replay = row.locator('[data-dlq-action="replay"]').bounding_box()
             assert purge is not None and replay is not None
             for button in (purge, replay):
-                assert button["height"] >= 44
-                assert button["width"] >= 44
+                assert button["height"] >= 44 - TOUCH_TARGET_ROUNDING
+                assert button["width"] >= 44 - TOUCH_TARGET_ROUNDING
                 assert button["x"] >= 0 and button["x"] + button["width"] <= viewport["width"]
             assert not overlaps(purge, replay)
 

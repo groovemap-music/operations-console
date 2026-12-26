@@ -171,6 +171,9 @@
             --mx-backdrop: rgba(26, 23, 20, 0.4);
         }
         html { accent-color: var(--accent); }
+        /* Keep the page's scrollbar always present: a tab taller than the screen would otherwise bring it
+           in after the tab bar was laid out, narrowing the bar under the tab just revealed (WebKit). */
+        html { overflow-y: scroll; }
         ::selection { background: var(--groovemap-brass); color: var(--groovemap-void); }
         [data-theme="light"] ::selection { background: var(--groovemap-oxblood); color: #ffffff; }
         body {
