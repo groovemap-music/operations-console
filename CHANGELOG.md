@@ -3,6 +3,65 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.6.0 (2026-12-25)
+
+### Release notes
+
+#### Breaking changes
+
+These changes need action from existing deployments and callers. Each item says what to do.
+
+- **`/api/services` and `/api/queues` change shape.** Each pipeline is now an object, not a bare list: `/api/services` returns `{"down", "services"}` and `/api/queues` returns `{"down", "queues_available", "queues"}`. Every configured pipeline is listed, down or not, so the routes agree with `/api/metrics`. When the broker scrape fails, `queues` is `null` and `queues_available` is `false`. Update any script or dashboard that reads these routes to take the list from `services` or `queues`, and to handle `null`.
+- **Unmeasured values are `null` or `unknown`, not `0`, `1` or `idle`.** A failed PostgreSQL or Neo4j read reports `connection_count: null` (Neo4j no longer reports a fixed `1`), a query with no row is `null` (not 0 MB), a 200 health answer without a status is `unknown` (not healthy), and a pipeline is down only when no service answered. The cards show "—" and the Extraction Control badge reads Unknown until the run history answers. Treat `null` as "no reading" in alerts and queries, or a missing value will read as a number or as healthy.
+- **The live feed refuses a WebSocket whose `Origin` is not the `Host`.** The handshake is refused (close code 1008) before the ticket is redeemed when `Origin` is missing, or when its host and port differ from the request's `Host` header. The refused origin is logged at warning level, and the scheme is not compared. A reverse proxy must forward the browser's own `Host` header unchanged: the console compares `Origin` with `Host` and does not read `X-Forwarded-Host`. In nginx set `proxy_set_header Host $http_host;` (the default sends the upstream name), and in Traefik and Caddy leave Host rewriting off. A proxy that rewrites `Host`, or a client that sends no `Origin`, gets no live feed.
+- **Every HTTP response carries a strict Content-Security-Policy and other security headers.** The console sends `Content-Security-Policy` (`default-src 'self'`, `script-src 'self'`, `frame-ancestors 'none'`, `object-src 'none'`, `base-uri 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`, on pages, API, static files and errors. Framing the console in a frame or iframe stops working. So does any script injected into its pages (a proxy or analytics snippet that adds inline or third-party script) and any asset loaded from another origin. Styles may stay inline. Do not embed the console or inject scripts at the proxy, and make sure a proxy that sets its own security headers does not replace these with a weaker set.
+- **The console reports a different version and service name.** The app title, `/health` and the telemetry version now come from the package version (0.6.0), not the stale `0.1.0`, and `/health` also returns `version`. The service name is `operations-console`, not `dashboard`, in the app title, `/health` `service`, log fields and the default OpenTelemetry resource name (the title was "GrooveMap Dashboard"). Update dashboards, alerts and log filters that match `service="dashboard"` or `service.name=dashboard`. A deployment that sets `OTEL_SERVICE_NAME=dashboard` keeps that name for telemetry. The image version label is read from the `VERSION` build argument, which the release workflow passes.
+
+#### Other changes
+
+- **The console stays open, read-only, through a catalog-api outage.** A session that catalog-api confirmed within `SESSION_GRACE_SECONDS` (default 300, at most 900, never past the session's expiry) keeps its reads and the live feed while catalog-api is down (no answer, or 502, 503 or 504). Every state-changing request is refused with 503 `read-only`, and `/api/session` answers `verified: false` with `grace_until`. The console shows a read-only banner and disables actions, and lifts both when catalog-api confirms again. A login form shown for an unreachable console retries every 10 seconds. Set `SESSION_GRACE_SECONDS=0` to turn the grace off.
+- **The live feed badge says what it knows.** It reads "Live feed", shows the age of the last message, and turns amber with "stale" after 10 seconds (five missed two-second readings) without one. The console now publishes a reading every two seconds whatever its datastores do.
+- **Phones.** Every console tab fits a 320 px and 390 px screen without sideways scrolling, and the DLQ Replay and Purge buttons are 44 px touch targets. The tab bar marks its clipped edges and keeps the chosen tab in view.
+- **Clearer failures and prompts.** Errors name the failure in plain words and keep the raw upstream text as a tooltip. User Activity, Storage and Extraction Analysis show what failed, with a Retry where one applies, and triggering an extraction asks first, naming the source. Each dead-letter queue shows its depth, and queue totals without a reading show no data, not 0.
+- `just dev` serves the console over fixture readings and a fake catalog-api, with a fixture sign-in, so no GrooveMap stack is needed.
+
+### Feat
+
+- **dev**: add just dev, a signed-in console without a GrooveMap stack
+
+### Fix
+
+- **test**: keep E2E coverage instrumentation inside the console's CSP
+- **ui**: keep the chosen tab in view as the tab bar resizes
+- **security**: reject bare CR in workflow files read by pin check
+- **docker**: take the image version from the release workflow's VERSION arg
+- **metadata**: one version and one service name for the console
+- **ui**: say what failed when User Activity or Storage cannot load
+- **security**: refuse a WebSocket handshake whose Origin is not the Host
+- **ui**: mark the tab bar's clipped edges and start the attention bar collapsed on phones
+- **checks**: build before license-check and name missing inputs instead of a traceback
+- **api**: list every pipeline, down or not, in /api/services and /api/queues
+- **security**: send CSP, frame, nosniff and referrer headers on every response
+- **extractions**: ask before triggering an extraction, naming the source
+- **ui**: label the feed badge Live feed, show the last message's age and go amber when stale
+- **errors**: name the failure in plain words and keep the raw upstream text as a tooltip
+- **startup**: log client created at startup and connected on the first successful read
+- **readings**: report unmeasured values as null and unknown, not 0, 1 or idle
+- **session**: keep the console open read-only through a catalog-api outage
+- **ui**: fit every console tab to a phone and make DLQ actions touch targets
+- **ui**: show a failed Extraction Analysis load as an inline error with Retry
+- **ui**: show each dead-letter queue's depth and count it in Purge and Replay
+- **ui**: show no data, not 0, for queue totals without a reading
+- **ui**: show the reading's age and mark the board stale
+- **dashboard**: publish the live snapshot every two seconds whatever the datastores do
+- **security**: apply Dependabot version cooldown consistently (#42)
+- **security**: apply Dependabot version cooldown consistently
+- **security**: integrate patched runtime metadata and contract overlay
+- **security**: merge Python security baseline into npm dependency update
+- **deps**: synchronize vendored browser assets and provenance
+- **packaging**: promote patched runtime and verify exact wheel dependencies
+- **security**: use patched JSON codec and retain dependency contracts
+
 ## v0.5.1 (2026-12-07)
 
 ### Release notes
