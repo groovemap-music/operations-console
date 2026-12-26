@@ -247,13 +247,17 @@ class TestRoute:
         assert vm.instant_times("acked") == [START, START, END, END]
 
     def test_a_running_run_is_read_up_to_now(self, client: TestClient, vm: FakeVictoriaMetrics) -> None:
-        # Started an hour ago, not at the fixed START: a run older than MAX_RUN is refused, so a fixed
-        # date would start failing once the calendar passed it.
+        # Started an hour before the wall clock, not at the fixed START: a run older than MAX_RUN is
+        # refused (and would be longer than the retained history), so a fixed date would start
+        # failing once the calendar passed it.
         started = datetime.now(UTC) - timedelta(hours=1)
+        before = datetime.now(UTC)
         response = client.get("/api/progress/discogs", params={"start": started.isoformat()})
+        after = datetime.now(UTC)
         assert response.status_code == 200
         end = datetime.fromisoformat(response.json()["end"])
         assert timedelta(minutes=59) < end - started < timedelta(minutes=61)
+        assert before - timedelta(seconds=1) <= end <= after + timedelta(seconds=1)
 
     def test_victoria_metrics_down_is_unavailable(self, client: TestClient, vm: FakeVictoriaMetrics) -> None:
         vm.status = 500

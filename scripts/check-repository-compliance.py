@@ -2,12 +2,15 @@
 
 import json
 import re
+import sys
 from pathlib import Path
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verify_automation_pin
+
+
 ROOT = Path(__file__).resolve().parents[1]
-AUTOMATION_CI_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
-AUTOMATION_RELEASE_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
 PYTHON_LIBRARIES_REVISION = "a81314453ac6d72870d415567d0fac330e5a9278"
 E2E_PROJECTS = {"chromium", "firefox", "webkit", "iphone", "ipad"}
 COVERAGE_FILES = (
@@ -45,9 +48,20 @@ assert 'cron: "0 4 * * 1"' in ci
 assert "github.actor" not in ci
 assert "dependabot" not in ci.lower()
 assert "fallback-command" not in ci
-assert workflow_jobs(ci) == {"required"}
-ci_target = re.search(r"groovemap-music/automation/\.github/workflows/reusable-ci\.yml@([^\s]+)", ci)
-assert ci_target is not None and ci_target.group(1) == AUTOMATION_CI_REVISION
+assert workflow_jobs(ci) == {"automation-pin", "required"}
+automation_pins = verify_automation_pin.collect_pins(ROOT / ".github/workflows")
+verify_automation_pin.single_release(automation_pins)
+assert {pin.workflow for pin in automation_pins} == {"reusable-ci.yml", "reusable-release.yml"}
+pin_job = re.search(r"(?m)^  automation-pin:\n((?:    .*\n|\n)+)", ci)
+assert pin_job is not None
+pin_job_text = pin_job.group(1)
+assert "    name: Automation pin\n" in pin_job_text
+assert re.search(r"(?m)^    runs-on: ubuntu-24\.04$", pin_job_text)
+assert "    permissions:\n      contents: read\n" in pin_job_text
+assert "secrets" not in pin_job_text and "check-command" not in pin_job_text and "setup-command" not in pin_job_text
+assert re.findall(r"(?m)^      - uses: (\S+)", pin_job_text) == ["actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"]
+assert "persist-credentials: false" in pin_job_text
+assert "python3 -I -B scripts/verify_automation_pin.py verify" in pin_job_text
 coverage_files = workflow_block_input(ci, "coverage-files")
 assert coverage_files == COVERAGE_FILES
 browser_mapping_lines = workflow_block_input(ci, "browser-coverage-mapping")
@@ -81,8 +95,6 @@ for marker in (
 
 release = (ROOT / ".github/workflows/release.yml").read_text()
 assert "attestations: write" in release
-release_target = re.search(r"groovemap-music/automation/\.github/workflows/reusable-release\.yml@([^\s]+)", release)
-assert release_target is not None and release_target.group(1) == AUTOMATION_RELEASE_REVISION
 for required_input in (
     "repository-name: operations-console",
     "release-command: just release-dry-run",

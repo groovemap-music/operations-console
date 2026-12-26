@@ -30,20 +30,18 @@ hygiene *args:
     #!/usr/bin/env bash
     set -euo pipefail
     set -- {{args}}
-    pin="$(cat .github/workflows/*.yml | sed -nE 's#^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*groovemap-music/automation/\.github/workflows/reusable-ci\.yml@([^[:space:]]+).*#\2#p' | sort -u)"
-    if [[ ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then
-      echo "ERROR .github/workflows/*.yml must pin reusable-ci.yml to exactly one full commit SHA" >&2
-      exit 2
-    fi
+    pin="$(python3 -I -B scripts/verify_automation_pin.py pin reusable-ci.yml)"
     cache="$(git rev-parse --git-common-dir)/publication-hygiene"
     script="$cache/$pin.py"
     if [[ "${1:-}" == --fetch ]]; then
+      python3 -I -B scripts/verify_automation_pin.py verify
       if [[ ! -s "$script" ]]; then
         mkdir -p "$cache"
         work="$(mktemp -d "$cache/fetch.XXXXXX")"
         trap 'rm -rf "$work"' EXIT
         git init --quiet --bare "$work/source"
         git --git-dir="$work/source" fetch --quiet --depth=1 --no-tags https://github.com/groovemap-music/automation.git "$pin"
+        test "$(git --git-dir="$work/source" rev-parse FETCH_HEAD)" = "$pin"
         git --git-dir="$work/source" show "$pin:scripts/publication-hygiene.py" > "$work/script.py"
         mv "$work/script.py" "$script"
       fi
