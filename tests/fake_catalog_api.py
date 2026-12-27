@@ -33,6 +33,13 @@ ADMIN_PASSWORD = "correct-horse-battery"  # Test-only credential for the in-memo
 # suite can watch a session expire mid-use without waiting out a real lifetime.
 SHORT_LIVED_EMAIL = "short-lived@example.com"
 SHORT_LIVED_SECONDS = 6
+# An admin with TOTP 2FA on: catalog-api v0.20.0 answers 401 ``requires_2fa`` until the login carries a
+# six-digit ``totp_code``. A code is good once; ``LOCKED_TOTP_EMAIL`` is answered 429, as after too many failures.
+TOTP_EMAIL = "totp-admin@example.com"
+TOTP_CODE = "123456"  # Test-only.
+LOCKED_TOTP_EMAIL = "locked-totp@example.com"
+THROTTLED_EMAIL = "throttled@example.com"
+THROTTLE_RETRY_AFTER = 45
 
 
 USER_STATS: dict[str, Any] = {
@@ -261,6 +268,8 @@ class FakeCatalogApi:
         self.dlq_parked = 0
         self.dlq_mode = "ok"
         self.dlq_replay_calls: list[dict[str, Any]] = []
+        self.used_totp_codes: set[str] = set()
+        self.login_bodies: list[dict[str, Any]] = []
         self.app = self._build_app()
 
     def mint(self, email: str = ADMIN_EMAIL, *, lifetime_seconds: float = 3600, is_admin: bool = True) -> str:
@@ -306,8 +315,24 @@ class FakeCatalogApi:
                 return JSONResponse({"detail": "Service not ready"}, status_code=503)
             body: dict[str, Any] = await request.json()
             email = str(body.get("email", "")).strip().lower()
-            if body.get("password") != ADMIN_PASSWORD or email not in {ADMIN_EMAIL, SHORT_LIVED_EMAIL}:
+            self.login_bodies.append(body)
+            if email == THROTTLED_EMAIL:
+                return JSONResponse(
+                    {"detail": "Too many failed sign-in attempts; try again later"},
+                    status_code=429,
+                    headers={"Retry-After": str(THROTTLE_RETRY_AFTER)},
+                )
+            if body.get("password") != ADMIN_PASSWORD or email not in {ADMIN_EMAIL, SHORT_LIVED_EMAIL, TOTP_EMAIL, LOCKED_TOTP_EMAIL}:
                 return JSONResponse({"detail": "Incorrect email or password"}, status_code=401)
+            if email in {TOTP_EMAIL, LOCKED_TOTP_EMAIL}:
+                code = body.get("totp_code")
+                if code is None:
+                    return JSONResponse({"detail": "Two-factor code required", "requires_2fa": True}, status_code=401)
+                if email == LOCKED_TOTP_EMAIL:
+                    return JSONResponse({"detail": "Account temporarily locked due to failed 2FA attempts"}, status_code=429)
+                if code != TOTP_CODE or code in self.used_totp_codes:
+                    return JSONResponse({"detail": "Invalid TOTP code"}, status_code=401)
+                self.used_totp_codes.add(code)
             lifetime = SHORT_LIVED_SECONDS if email == SHORT_LIVED_EMAIL else 3600
             return JSONResponse({"access_token": self.mint(email, lifetime_seconds=lifetime), "token_type": "bearer", "expires_in": lifetime})
 
@@ -354,6 +379,13 @@ class FakeCatalogApi:
         @app.get(catalog_admin_contract.ADMIN_STORAGE_PATH)
         async def storage(request: Request) -> JSONResponse:
             return stats_read(request, STORAGE)
+
+        @app.post("/__fake__/totp-reset")
+        async def reset_totp(request: Request) -> JSONResponse:
+            """Forget which codes were used, so each browser test starts with a fresh code."""
+            self.used_totp_codes.clear()
+            self.login_bodies.clear()
+            return JSONResponse({"used": 0})
 
         @app.post("/__fake__/stats-failure")
         async def set_stats_failure(request: Request) -> JSONResponse:
