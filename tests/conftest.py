@@ -224,7 +224,7 @@ def browser(browser_type_launch_args: dict[str, Any]) -> Iterator[Browser]:
         engine = getattr(playwright, engine_name)
         launch_args = dict(browser_type_launch_args)
         if engine_name == "chromium":
-            launch_args["args"] = ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+            launch_args["args"] = ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--mute-audio"]
         _DEVICE_CONTEXT.clear()
         if project in {"iphone", "ipad"}:
             device_name = "iPhone 15" if project == "iphone" else "iPad (gen 11)"

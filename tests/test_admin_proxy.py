@@ -171,6 +171,50 @@ class TestLoginProxy:
         mock_instance.post.assert_called_once()
 
     @patch("dashboard.admin_proxy.httpx.AsyncClient")
+    def test_forwards_the_totp_code_to_catalog_api(self, mock_cls_patch: AsyncMock, proxy_client: TestClient) -> None:
+        _mock_cls, mock_instance = _mock_httpx("post", 200, b'{"access_token":"tok","token_type":"bearer","expires_in":1800}')
+        mock_cls_patch.return_value = mock_instance
+
+        resp = proxy_client.post("/admin/api/login", json={"email": "a@b.com", "password": "testtest", "totp_code": "123456"})
+
+        assert resp.status_code == 200
+        sent = json.loads(mock_instance.post.call_args.kwargs["content"])
+        assert sent == {"email": "a@b.com", "password": "testtest", "totp_code": "123456"}
+
+    @patch("dashboard.admin_proxy.httpx.AsyncClient")
+    def test_requires_2fa_reaches_the_browser_without_a_session(self, mock_cls_patch: AsyncMock, proxy_client: TestClient) -> None:
+        body = b'{"detail":"Two-factor code required","requires_2fa":true}'
+        _mock_cls, mock_instance = _mock_httpx("post", 401, body)
+        mock_cls_patch.return_value = mock_instance
+
+        resp = proxy_client.post("/admin/api/login", json={"email": "a@b.com", "password": "testtest"})
+
+        assert resp.status_code == 401
+        assert resp.json() == {"detail": "Two-factor code required", "requires_2fa": True}
+        assert "set-cookie" not in resp.headers, "no session starts before the code is proven"
+
+    @patch("dashboard.admin_proxy.httpx.AsyncClient")
+    def test_a_wrong_or_used_code_stays_a_401_without_a_session(self, mock_cls_patch: AsyncMock, proxy_client: TestClient) -> None:
+        _mock_cls, mock_instance = _mock_httpx("post", 401, b'{"detail":"Invalid TOTP code"}')
+        mock_cls_patch.return_value = mock_instance
+
+        resp = proxy_client.post("/admin/api/login", json={"email": "a@b.com", "password": "testtest", "totp_code": "000000"})
+
+        assert resp.status_code == 401
+        assert resp.json() == {"detail": "Invalid TOTP code"}
+        assert "set-cookie" not in resp.headers
+
+    @patch("dashboard.admin_proxy.httpx.AsyncClient")
+    def test_a_lockout_keeps_its_429_and_wait(self, mock_cls_patch: AsyncMock, proxy_client: TestClient) -> None:
+        _mock_cls, mock_instance = _mock_httpx("post", 429, b'{"detail":"locked"}', headers={"Retry-After": "30"})
+        mock_cls_patch.return_value = mock_instance
+
+        resp = proxy_client.post("/admin/api/login", json={"email": "a@b.com", "password": "testtest", "totp_code": "000000"})
+
+        assert resp.status_code == 429
+        assert resp.headers["retry-after"] == "30"
+
+    @patch("dashboard.admin_proxy.httpx.AsyncClient")
     def test_login_without_body(self, mock_cls_patch: AsyncMock, proxy_client: TestClient) -> None:
         _mock_cls, mock_instance = _mock_httpx("post", 422, b'{"detail":"body required"}')
         mock_cls_patch.return_value = mock_instance
