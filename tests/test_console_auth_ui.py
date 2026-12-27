@@ -26,7 +26,16 @@ from tests.e2e_console import (
     session_cookie,
     sign_in,
 )
-from tests.fake_catalog_api import ADMIN_EMAIL, ADMIN_PASSWORD, SHORT_LIVED_EMAIL
+from tests.fake_catalog_api import (
+    ADMIN_EMAIL,
+    ADMIN_PASSWORD,
+    LOCKED_TOTP_EMAIL,
+    SHORT_LIVED_EMAIL,
+    THROTTLE_RETRY_AFTER,
+    THROTTLED_EMAIL,
+    TOTP_CODE,
+    TOTP_EMAIL,
+)
 
 
 if TYPE_CHECKING:
@@ -122,6 +131,85 @@ class TestAnonymousBrowser:
         page.goto(f"{CONSOLE_URL}{path}", wait_until="domcontentloaded")
         expect(page).to_have_url(f"{CONSOLE_URL}/")
         expect(page.locator("#login-view")).to_be_visible(timeout=10000)
+
+
+@pytest.mark.e2e
+@pytest.mark.usefixtures("test_server")
+class TestTwoFactorLogin:
+    @pytest.fixture(autouse=True)
+    def _fresh_codes(self) -> None:
+        fake_catalog("totp-reset")
+
+    def _submit_credentials(self, page: Page, email: str) -> None:
+        page.goto(CONSOLE_URL, wait_until="domcontentloaded", timeout=10000)
+        expect(page.locator("#login-view")).to_be_visible(timeout=10000)
+        expect(page.locator("#login-2fa")).to_be_hidden()
+        page.fill("#login-email", email)
+        page.fill("#login-password", ADMIN_PASSWORD)
+        page.click("#login-btn")
+
+    def test_the_code_is_asked_for_only_after_the_password_and_signs_in(self, page: Page) -> None:
+        page.set_viewport_size({"width": 375, "height": 667})
+        self._submit_credentials(page, TOTP_EMAIL)
+
+        code = page.locator("#login-totp")
+        expect(code).to_be_visible(timeout=10000)
+        expect(code).to_be_focused()
+        assert code.get_attribute("inputmode") == "numeric"
+        assert code.get_attribute("autocomplete") == "one-time-code"
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth"), "no sideways scroll on a phone"
+        box = code.bounding_box()
+        assert box is not None
+        assert box["height"] >= 44
+        assert box["x"] >= 0
+        assert box["x"] + box["width"] <= 375
+        expect(page.locator("#console-view")).to_be_hidden()
+
+        code.fill(TOTP_CODE)
+        page.click("#login-btn")
+        expect(page.locator("#console-view")).to_be_visible(timeout=10000)
+        assert session_cookie(page) is not None
+        assert page.evaluate(_SCRIPT_READABLE).count(ADMIN_PASSWORD) == 0
+
+    def test_a_wrong_code_and_then_a_used_code_are_refused(self, page: Page) -> None:
+        self._submit_credentials(page, TOTP_EMAIL)
+        expect(page.locator("#login-totp")).to_be_visible(timeout=10000)
+
+        page.fill("#login-totp", "000000")
+        page.click("#login-btn")
+        expect(page.locator("#login-error")).to_contain_text("not accepted", timeout=10000)
+        expect(page.locator("#console-view")).to_be_hidden()
+
+        page.fill("#login-totp", TOTP_CODE)
+        page.click("#login-btn")
+        expect(page.locator("#console-view")).to_be_visible(timeout=10000)
+        page.click("#logout-btn")
+        expect(page.locator("#login-view")).to_be_visible()
+
+        # The same code a second time: the code step starts again and the used code is refused.
+        page.fill("#login-email", TOTP_EMAIL)
+        page.fill("#login-password", ADMIN_PASSWORD)
+        page.click("#login-btn")
+        expect(page.locator("#login-totp")).to_be_visible(timeout=10000)
+        page.fill("#login-totp", TOTP_CODE)
+        page.click("#login-btn")
+        expect(page.locator("#login-error")).to_contain_text("already used", timeout=10000)
+        expect(page.locator("#console-view")).to_be_hidden()
+
+    def test_a_lockout_is_shown_as_one(self, page: Page) -> None:
+        self._submit_credentials(page, LOCKED_TOTP_EMAIL)
+        page.fill("#login-totp", TOTP_CODE)
+        page.click("#login-btn")
+        expect(page.locator("#login-error")).to_contain_text("Sign-in is locked", timeout=10000)
+
+    def test_a_throttled_sign_in_shows_its_wait(self, page: Page) -> None:
+        self._submit_credentials(page, THROTTLED_EMAIL)
+        expect(page.locator("#login-error")).to_contain_text(f"{THROTTLE_RETRY_AFTER} seconds", timeout=10000)
+        expect(page.locator("#login-2fa")).to_be_hidden()
+
+    def test_an_admin_without_two_factor_never_sees_the_code_field(self, page: Page) -> None:
+        sign_in(page)
+        expect(page.locator("#login-2fa")).to_be_hidden()
 
 
 @pytest.mark.e2e

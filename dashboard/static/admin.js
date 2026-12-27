@@ -463,6 +463,11 @@ class TabStrip {
     }
 }
 
+function formatLockoutWait(seconds) {
+    if (seconds < 90) return `${seconds} second${seconds === 1 ? '' : 's'}`;
+    return `${Math.ceil(seconds / 60)} minutes`;
+}
+
 class AdminDashboardState {
     constructor() {
         // Bumped whenever a session starts or ends, so an answer about an earlier one is ignored.
@@ -575,6 +580,22 @@ class AdminInteractions {
         const passwordInput = document.getElementById('login-password');
         if (passwordInput) {
             passwordInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') this.login();
+            });
+        }
+
+        // Editing the credentials ends the code step: the code belongs to the account just tried.
+        for (const id of ['login-email', 'login-password']) {
+            document.getElementById(id)?.addEventListener('input', () => {
+                if (this.twoFactorShown) this.showTwoFactor(false);
+            });
+        }
+        const totpInput = document.getElementById('login-totp');
+        if (totpInput) {
+            totpInput.addEventListener('input', () => {
+                totpInput.value = totpInput.value.replace(/[^\d\s-]/g, '');
+            });
+            totpInput.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') this.login();
             });
         }
@@ -799,6 +820,7 @@ class AdminInteractions {
         if (consoleView) consoleView.style.display = 'none';
         if (loginView) loginView.style.display = 'flex';
 
+        if (wasSignedIn) this.showTwoFactor(false);
         const reasonEl = document.getElementById('login-reason');
         if (reasonEl) {
             const message = reason ? (SESSION_END_MESSAGES[reason] || SESSION_END_MESSAGES.invalid) : '';
@@ -1024,16 +1046,43 @@ class AdminInteractions {
 
     // ─── Auth ────────────────────────────────────────────────────────────────
 
+    // The code field appears only once catalog-api has said this admin needs one (a 401 with
+    // requires_2fa). The password stays in its own form field for the resend and nowhere else:
+    // not in storage, not in a variable that outlives this call, not in any message.
+    showTwoFactor(visible) {
+        const block = document.getElementById('login-2fa');
+        if (block) block.style.display = visible ? 'block' : 'none';
+        const codeInput = document.getElementById('login-totp');
+        if (codeInput && !visible) codeInput.value = '';
+        this.twoFactorShown = visible;
+    }
+
     async login() {
         const email = document.getElementById('login-email').value.trim();
         const password = document.getElementById('login-password').value;
+        const codeInput = document.getElementById('login-totp');
         const errorEl = document.getElementById('login-error');
         const loginBtn = document.getElementById('login-btn');
-
-        if (!email || !password) {
-            errorEl.textContent = 'Email and password are required';
+        const showError = (message) => {
+            errorEl.textContent = message;
             errorEl.style.display = 'block';
+        };
+
+        if (loginBtn.disabled) return;
+        if (!email || !password) {
+            showError('Email and password are required');
             return;
+        }
+
+        const payload = { email, password };
+        if (this.twoFactorShown) {
+            const code = codeInput.value.replace(/[\s-]/g, '');
+            if (!/^\d{6}$/.test(code)) {
+                showError('Enter the 6-digit code from your authenticator app');
+                codeInput.focus();
+                return;
+            }
+            payload.totp_code = code;
         }
 
         loginBtn.disabled = true;
@@ -1043,7 +1092,7 @@ class AdminInteractions {
             const response = await fetch('/admin/api/login', {
                 method: 'POST',
                 headers: { ...CONSOLE_REQUEST_HEADERS, 'Content-Type': 'application/json' },
-                body: JSON.stringify({ email, password }),
+                body: JSON.stringify(payload),
             });
 
             if (response.ok) {
@@ -1052,15 +1101,33 @@ class AdminInteractions {
                 this.sessionGeneration += 1;
                 localStorage.removeItem(SIGNOUT_PENDING_KEY);
                 document.getElementById('login-password').value = '';
+                this.showTwoFactor(false);
                 await this.resumeSession();
+                return;
+            }
+            const err = await response.json().catch(() => ({}));
+            if (response.status === 401 && err.requires_2fa === true) {
+                // The password was right; ask for the code and resend the same credentials with it.
+                this.showTwoFactor(true);
+                showError('Two-factor authentication is on for this account. Enter your authentication code.');
+                codeInput.focus();
+            } else if (response.status === 429) {
+                // Either the per-account sign-in throttle (with Retry-After) or the 2FA lockout (without).
+                const wait = Number.parseInt(response.headers?.get?.('Retry-After') ?? '', 10);
+                const lockout = `Sign-in is locked: ${err.detail || 'too many failed attempts'}`;
+                showError(Number.isFinite(wait) && wait > 0 ? `${lockout}. Try again in ${formatLockoutWait(wait)}.` : `${lockout}.`);
+                if (this.twoFactorShown) codeInput.value = '';
+            } else if (this.twoFactorShown && response.status === 401 && /totp|code/i.test(err.detail || '')) {
+                // A wrong code, or one already used: codes are single-use, so a fresh one is needed.
+                showError('That code was not accepted. It may be wrong or already used; wait for a new code and try again.');
+                codeInput.value = '';
+                codeInput.focus();
             } else {
-                const err = await response.json().catch(() => ({}));
-                errorEl.textContent = err.detail || 'Invalid credentials';
-                errorEl.style.display = 'block';
+                showError(err.detail || 'Invalid credentials');
+                if (this.twoFactorShown && response.status === 401) this.showTwoFactor(false);
             }
         } catch {
-            errorEl.textContent = 'Connection error. Please try again.';
-            errorEl.style.display = 'block';
+            showError('Connection error. Please try again.');
         } finally {
             loginBtn.disabled = false;
         }

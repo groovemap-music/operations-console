@@ -60,6 +60,13 @@ page: until `catalog-api` confirms an admin session it shows only the login form
 sign-in the live **Overview** tab comes first, followed by the admin tabs. The old
 `http://<host>:8003/admin` and `/admin.html` addresses redirect to `/`.
 
+**Two-factor login.** If the admin account has two-factor login on, the form asks for an
+authentication code only after the password is accepted: enter the 6-digit code from your
+authenticator app and sign in again (the password stays in the form for that). A wrong code, or a
+code already used once, is refused; wait for the next code. A lockout is shown as a lockout, with
+the wait when `catalog-api` gives one. The admin login takes only the 6-digit code, not a recovery
+code (needs `catalog-api` v0.20.0 or later). Admins without two-factor login sign in as before.
+
 The session cookie is `Secure` by default, so the browser keeps it only over HTTPS or on
 `http://localhost` (Chromium and Firefox; Safari refuses it there too). To sign in over plain
 HTTP from another host, or from Safari on `localhost`, the deployment must set
