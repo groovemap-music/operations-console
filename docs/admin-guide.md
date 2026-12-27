@@ -65,7 +65,7 @@ authentication code only after the password is accepted: enter the 6-digit code 
 authenticator app and sign in again (the password stays in the form for that). A wrong code, or a
 code already used once, is refused; wait for the next code. A lockout is shown as a lockout, with
 the wait when `catalog-api` gives one. The admin login takes only the 6-digit code, not a recovery
-code (needs `catalog-api` v0.20.0 or later). Admins without two-factor login sign in as before.
+code (needs `catalog-api` v0.19.0 or later). Admins without two-factor login sign in as before.
 
 The session cookie is `Secure` by default, so the browser keeps it only over HTTPS or on
 `http://localhost` (Chromium and Firefox; Safari refuses it there too). To sign in over plain
