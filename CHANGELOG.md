@@ -3,6 +3,16 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.7.0 (2026-12-26)
+
+### Release notes
+
+Admins with two-factor login on need this release with catalog-api v0.19.0 or later. From catalog-api v0.19.0, an admin with two-factor login on could not sign in to console v0.6.0, because that console never sent the code. v0.7.0 asks for the 6-digit code from the authenticator app once the password is accepted, then resends the credentials with it. A wrong or already-used code, and a lockout, each show a message. Recovery codes are not accepted at the admin login, so the form does not offer one. Admins without two-factor login see no change.
+
+### Feat
+
+- **login**: ask for the admin two-factor code when catalog-api requires it
+
 ## v0.6.0 (2026-12-25)
 
 ### Release notes
