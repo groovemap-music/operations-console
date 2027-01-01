@@ -140,9 +140,18 @@ describe('AdminDashboard.replayDlq', () => {
         expect(app.showToast.mock.calls[0][0]).toContain('not a known');
     });
 
-    it('reports a connection error', async () => {
-        app.authFetch = vi.fn(async () => { throw new Error('down'); });
+    it('says the console server could not be reached, as trigger and purge do', async () => {
+        app.authFetch = vi.fn(async () => { throw Object.assign(new Error('down'), { unreachable: true }); });
+        app.showFailureToast = vi.fn();
         await app.replayDlq('q.dlq');
-        expect(app.showToast).toHaveBeenCalledWith('Connection error', 'error');
+        expect(app.showFailureToast).toHaveBeenCalledWith('Replay of q.dlq', 'could not reach the console server');
+    });
+
+    it('shows nothing when the session expired', async () => {
+        app.authFetch = vi.fn(async () => { throw Object.assign(new Error('Session expired'), { sessionExpired: true }); });
+        app.showFailureToast = vi.fn();
+        await app.replayDlq('q.dlq');
+        expect(app.showFailureToast).not.toHaveBeenCalled();
+        expect(app.showToast).not.toHaveBeenCalled();
     });
 });

@@ -1055,6 +1055,12 @@
                     <h3 class="text-sm font-semibold flex items-center gap-2">
                         <span class="material-symbols-outlined text-sm t-dim">history</span> Extraction History
                     </h3>
+                    <div class="flex items-center gap-3 card-head-controls">
+                        <span id="history-error" role="alert" class="text-xs st-warn flex items-center gap-1" style="display:none">
+                            <span class="material-symbols-outlined text-xs">warning</span> <span id="history-error-msg"></span>
+                            <button id="history-retry-btn" class="text-xs font-bold uppercase tracking-wider t-dim hover:t-high transition-colors ml-2">Retry</button>
+                        </span>
+                    </div>
                 </div>
                 <div id="extraction-history" class="overflow-x-auto">
                     <table class="w-full text-xs">
@@ -1138,7 +1144,13 @@
 
                 <!-- Sync activity cards -->
                 <div class="mb-6">
-                    <p class="text-[10px] font-bold uppercase tracking-wider t-muted mb-3">Sync Activity</p>
+                    <div class="flex items-center gap-3 mb-3">
+                        <p class="text-[10px] font-bold uppercase tracking-wider t-muted">Sync Activity</p>
+                        <span id="sync-error" role="alert" class="text-xs st-warn flex items-center gap-1" style="display:none">
+                            <span class="material-symbols-outlined text-xs">warning</span> <span id="sync-error-msg"></span>
+                            <button id="sync-retry-btn" class="text-xs font-bold uppercase tracking-wider t-dim hover:t-high transition-colors ml-2">Retry</button>
+                        </span>
+                    </div>
                     <div class="flex gap-4" id="sync-activity-cards">
                         <div class="stat-card">
                             <p class="text-[10px] font-bold uppercase tracking-wider t-muted mb-1">Syncs / Day (7d)</p>
