@@ -10,12 +10,17 @@ The fake catalog-api runs as its own server, so every session check crosses a re
 """
 # mypy: disable-error-code="no-untyped-def"
 
+import os
 import re
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, expect, sync_playwright
 
+from tests.conftest import _server_log, _start_server, _stop_server, _wait_until_ready
 from tests.e2e_console import (
     CONSOLE_HEADERS,
     CONSOLE_URL,
@@ -23,6 +28,7 @@ from tests.e2e_console import (
     SECURE_COOKIE,
     WS_URL,
     fake_catalog,
+    free_port,
     session_cookie,
     sign_in,
 )
@@ -39,7 +45,7 @@ from tests.fake_catalog_api import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 
 ADMIN_TABS = [
@@ -418,3 +424,107 @@ class TestBearerStaysOutOfScript:
             response = page.request.post(f"{CONSOLE_URL}{path}", headers={"Origin": ATTACKER, "Sec-Fetch-Site": "cross-site"})
             assert response.status == 403, path
         assert page.request.get(f"{CONSOLE_URL}/api/session").ok
+
+
+# A host name that is not localhost, so Chromium does not treat the page as a secure context and
+# drops a Secure cookie; the launch argument below maps it to the loopback the servers listen on.
+PLAIN_HTTP_HOST = "console.test"
+COOKIE_DROPPED = "did not keep the session cookie"
+
+
+@pytest.fixture(scope="module")
+def plain_http_consoles() -> Iterator[dict[str, str]]:
+    """Two consoles over one fake catalog-api: the default Secure cookie, and SESSION_COOKIE_SECURE=false."""
+    if os.environ.get("GROOVEMAP_E2E_PROJECT", "chromium") != "chromium":
+        pytest.skip("host-resolver-rules is a Chromium launch argument; only the Chromium project runs this")
+    root = str(Path(__file__).resolve().parents[1])
+    catalog_port, secure_port, plain_port = free_port(), free_port(), free_port()
+    token = uuid.uuid4().hex
+    env = {
+        **os.environ,
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONPATH": root + os.pathsep + os.environ.get("PYTHONPATH", ""),
+        "API_HOST": "127.0.0.1",
+        "API_PORT": str(catalog_port),
+        "SESSION_CACHE_SECONDS": "0",
+        "E2E_RUN_TOKEN": token,
+    }
+    catalog = _start_server("tests.fake_catalog_api:create_app", catalog_port, env, root)
+    started = [catalog]
+    try:
+        _wait_until_ready(catalog, f"http://127.0.0.1:{catalog_port}/__fake__/health", root, _server_log(root, catalog_port), token)
+        for port, secure in ((secure_port, "true"), (plain_port, "false")):
+            console = _start_server("tests.dashboard_test_app:create_test_app", port, {**env, "SESSION_COOKIE_SECURE": secure}, root)
+            started.append(console)
+            _wait_until_ready(console, f"http://127.0.0.1:{port}/health", root, _server_log(root, port), token)
+        yield {"secure": f"http://{PLAIN_HTTP_HOST}:{secure_port}", "plain": f"http://{PLAIN_HTTP_HOST}:{plain_port}"}
+    finally:
+        for process in reversed(started):
+            _stop_server(process)
+
+
+def _with_host_mapped_chromium(body: Callable[[Page], None]) -> None:
+    """Run ``body`` on a page of its own Chromium, launched so that PLAIN_HTTP_HOST resolves to the loopback.
+
+    The suite's shared browser holds Playwright's sync API on the test thread, which allows no second
+    one there, so this browser lives on a thread of its own and the whole body runs on it.
+    """
+
+    def run() -> None:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--mute-audio",
+                    f"--host-resolver-rules=MAP {PLAIN_HTTP_HOST} 127.0.0.1",
+                ],
+            )
+            try:
+                context = browser.new_context()
+                body(context.new_page())
+            finally:
+                browser.close()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(run).result()
+
+
+def _submit_login(page: Page, url: str) -> None:
+    page.goto(url, wait_until="domcontentloaded", timeout=10000)
+    expect(page.locator("#login-view")).to_be_visible(timeout=10000)
+    page.fill("#login-email", ADMIN_EMAIL)
+    page.fill("#login-password", ADMIN_PASSWORD)
+    page.click("#login-btn")
+
+
+@pytest.mark.e2e
+class TestPlainHttpFromAnotherHost:
+    def test_a_dropped_session_cookie_is_named_not_called_an_expiry(self, plain_http_consoles: dict[str, str]) -> None:
+        def body(page: Page) -> None:
+            logins: list[int] = []
+            page.on("response", lambda response: logins.append(response.status) if response.url.endswith("/admin/api/login") else None)
+            for attempt in (1, 2):
+                _submit_login(page, plain_http_consoles["secure"])
+                reason = page.locator("#login-reason")
+                expect(reason).to_contain_text(COOKIE_DROPPED, timeout=10000)
+                expect(reason).to_contain_text("plain HTTP")
+                expect(reason).to_contain_text("Use HTTPS")
+                expect(reason).to_contain_text("SESSION_COOKIE_SECURE=false")
+                expect(reason).not_to_contain_text("expired")
+                assert _reason(page) == "cookie-dropped"
+                expect(page.locator("#console-view")).to_be_hidden()
+                assert logins == [200] * attempt, "the password was accepted each time"
+
+        _with_host_mapped_chromium(body)
+
+    def test_the_same_host_signs_in_when_the_cookie_is_not_secure(self, plain_http_consoles: dict[str, str]) -> None:
+        def body(page: Page) -> None:
+            _submit_login(page, plain_http_consoles["plain"])
+            expect(page.locator("#console-view")).to_be_visible(timeout=10000)
+            expect(page.locator("#login-reason")).to_be_hidden()
+
+        _with_host_mapped_chromium(body)

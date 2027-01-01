@@ -14,7 +14,7 @@ just setup
 
 export NEO4J_HOST=localhost NEO4J_USERNAME=neo4j NEO4J_PASSWORD=<password>
 export POSTGRES_HOST=localhost POSTGRES_USERNAME=<user> POSTGRES_PASSWORD=<password> POSTGRES_DATABASE=<database>
-export SESSION_COOKIE_SECURE=false   # only for plain-HTTP access from a host other than localhost
+export SESSION_COOKIE_SECURE=false   # plain HTTP from another host only, on a network you trust; prefer HTTPS
 uv run operations-console
 ```
 
