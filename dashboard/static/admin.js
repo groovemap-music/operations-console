@@ -1491,8 +1491,12 @@ class AdminQueues extends AdminExtractions {
 
             if (response.ok) {
                 const data = await response.json().catch(() => ({}));
-                const count = data.purged != null ? data.purged : 0;
-                this.showToast(`Purged ${count} message(s) from ${queue}`, 'success');
+                // catalog-api's DlqPurgeResponse names the count messages_purged. A body without it is not "0".
+                if (Number.isInteger(data.messages_purged)) {
+                    this.showToast(`Purged ${data.messages_purged} message(s) from ${queue}`, 'success');
+                } else {
+                    this.showToast(`${queue} was purged; catalog-api did not say how many messages it held`, 'success');
+                }
             } else {
                 const err = await response.json().catch(() => ({}));
                 this.showFailureToast(`Purge of ${queue}`, err.detail, response.status);

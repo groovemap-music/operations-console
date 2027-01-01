@@ -40,8 +40,8 @@ if TYPE_CHECKING:
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CONSOLE_APP = "tests.dashboard_test_app:create_test_app"
-CATALOG_APP = "tests.fake_catalog_api:create_app"
+CONSOLE_APP = "tests.dashboard_test_app:create_demo_app"
+CATALOG_APP = "tests.fake_catalog_api:create_demo_app"
 DEFAULT_PORT = 8003
 READY_SECONDS = 30.0
 

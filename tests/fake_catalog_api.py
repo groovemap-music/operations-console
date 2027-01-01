@@ -3,7 +3,10 @@
 It answers the promoted operations the console's session gate and login flow call
 (``admin_login``, ``admin_session``, ``admin_logout``, ``admin_extractions``) with
 catalog-api's documented statuses: 401 for missing, unknown, expired, or revoked tokens and
-403 for an authenticated non-admin. It also serves the audit log and the three Identity Ledger
+403 for an authenticated non-admin. It answers the extraction trigger (202 ``{id, status, source}``, 409 while busy), the DLQ purge
+(``{queue, messages_purged}``) and one extraction-analysis version, each in the shape of catalog-api's own
+router and models; ``/__fake__/actions`` resets and steers them and reports what the upstream received.
+It also serves the audit log and the three Identity Ledger
 operations (``admin_identity_ledger_works``, ``admin_identity_ledger_work``,
 ``admin_identity_ledger_density``) from fixtures a test can replace. Each ledger payload carries
 ``refreshed_at``; ``/__fake__/ledger-building`` makes the list and the strip answer catalog-api's
@@ -17,6 +20,7 @@ from __future__ import annotations
 
 import copy
 import secrets
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -25,6 +29,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from dashboard import catalog_admin_contract
+from dashboard.catalog_contract import CONSUMER_SOURCES, dead_letter_queue_name, entity_types
 
 
 ADMIN_EMAIL = "admin@example.com"
@@ -69,6 +74,39 @@ STORAGE: dict[str, Any] = {
     },
     "valkey": {"status": "ok", "memory_used": "12 MB", "memory_peak": "20 MB", "total_keys": 300, "keys_by_prefix": {"session:": 120}},
 }
+
+# The dead-letter queues catalog-api knows (its ``_VALID_DLQ_NAMES``): one per registered consumer and entity.
+# Any other name, whatever its suffix, is answered 404 by purge and replay.
+VALID_DLQ_NAMES: tuple[str, ...] = tuple(
+    dead_letter_queue_name(consumer, entity) for consumer, info in CONSUMER_SOURCES.items() for entity in entity_types(info["source"])
+)
+
+# What ``just dev`` starts with: the Discogs artists DLQ holds 12 messages and one MusicBrainz DLQ holds 3.
+DEMO_DLQ_DEPTHS = {
+    dead_letter_queue_name("graphinator", "artists"): 12,
+    dead_letter_queue_name("brainzgraphinator", "releases"): 3,
+}
+
+# One extraction-analysis version, in the shapes catalog-api's extraction_analysis router answers
+# (``_scan_versions``, ``_build_violation_summary``, ``_build_skipped_summary``, ``_pipeline_status``).
+ANALYSIS_VERSION = "20261201"
+ANALYSIS_VERSIONS: dict[str, Any] = {
+    "versions": [{"version": ANALYSIS_VERSION, "source": "discogs", "entity_types": ["artists", "releases"]}],
+}
+ANALYSIS_SUMMARY: dict[str, Any] = {
+    "version": ANALYSIS_VERSION,
+    "source": "discogs",
+    "pipeline_status": {"download_phase": "completed", "processing_phase": "completed"},
+    "skipped": {"releases": {"count": 2, "reasons": ["Missing title"]}},
+    "total": 5,
+    "by_severity": {"error": 2, "warning": 3},
+    "by_entity": {"artists": {"total": 2, "errors": 1, "warnings": 1}, "releases": {"total": 3, "errors": 1, "warnings": 2}},
+    "by_rule": [
+        {"rule": "missing-name", "entity_type": "artists", "severity": "error", "count": 1},
+        {"rule": "odd-year", "entity_type": "releases", "severity": "warning", "count": 2},
+    ],
+}
+ANALYSIS_PARSING_ERRORS: dict[str, Any] = {"total": 0, "by_entity": {}}
 
 LEDGER_WORK = "00000000-0000-4000-8000-000000000101"
 LEDGER_OTHER_WORK = "00000000-0000-4000-8000-000000000102"
@@ -253,8 +291,8 @@ class FakeToken:
 class FakeCatalogApi:
     """catalog-api's admin auth contract, held in memory."""
 
-    def __init__(self) -> None:
-        """Start with no sessions and catalog-api reachable."""
+    def __init__(self, dlq_depths: dict[str, int] | None = None) -> None:
+        """Start with no sessions and catalog-api reachable; ``dlq_depths`` is how many messages each named DLQ holds (default none)."""
         self.tokens: dict[str, FakeToken] = {}
         self.outage = False
         self.session_calls = 0
@@ -264,10 +302,17 @@ class FakeCatalogApi:
         # When set, the user-statistics, sync-activity and storage reads answer this status instead of data.
         self.stats_failure: int | None = None
         self.ledger_retry_after = 60
-        # DLQ replay scenario: messages parked, and how the replay ends ("ok", "work-queue-missing", "partial").
-        self.dlq_parked = 0
+        # DLQ scenario: messages parked per queue, and how the replay ends ("ok", "work-queue-missing", "partial").
+        self.dlq_depths: dict[str, int] = {name: (dlq_depths or {}).get(name, 0) for name in VALID_DLQ_NAMES}
+        self.last_dlq: str | None = None  # the queue a purge or replay last acted on
         self.dlq_mode = "ok"
         self.dlq_replay_calls: list[dict[str, Any]] = []
+        # Extraction runs started through the trigger route, newest first, as the history lists them.
+        self.extractions: list[dict[str, Any]] = []
+        self.trigger_calls: list[dict[str, Any]] = []
+        self.trigger_mode = "ok"
+        self.purge_calls: list[dict[str, Any]] = []
+        self.purge_mode = "ok"
         self.used_totp_codes: set[str] = set()
         self.login_bodies: list[dict[str, Any]] = []
         self.app = self._build_app()
@@ -286,6 +331,12 @@ class FakeCatalogApi:
     def revoke(self, token: str) -> None:
         """Revoke a bearer, as a logout or password change elsewhere would."""
         self.tokens[token].revoked = True
+
+    def _parked(self) -> int:
+        """Messages in the DLQ last acted on, or the fullest one before any action (one-queue scenarios read this)."""
+        if self.last_dlq is not None:
+            return self.dlq_depths[self.last_dlq]
+        return max(self.dlq_depths.values(), default=0)
 
     def _live(self, request: Request) -> FakeToken | JSONResponse:
         if self.outage:
@@ -357,7 +408,82 @@ class FakeCatalogApi:
             record = self._live(request)
             if isinstance(record, JSONResponse):
                 return record
-            return JSONResponse({"extractions": []})
+            runs = copy.deepcopy(self.extractions)
+            return JSONResponse({"extractions": runs, "total": len(runs), "offset": 0, "limit": 50})
+
+        @app.post(catalog_admin_contract.ADMIN_EXTRACTION_TRIGGER_PATH, status_code=202)
+        async def trigger(request: Request) -> JSONResponse:
+            """Start a run as catalog-api does: 202 ``{id, status, source}``, 409 while that source's extractor is busy."""
+            record = self._live(request)
+            if isinstance(record, JSONResponse):
+                return record
+            body: dict[str, Any] = await request.json()
+            source = body.get("source")
+            if source not in catalog_admin_contract.ADMIN_EXTRACTION_TRIGGER_SOURCES:
+                return JSONResponse({"detail": "Unsupported extraction source"}, status_code=422)
+            self.trigger_calls.append({"source": source, "admin": record.email})
+            if self.trigger_mode == "busy":
+                return JSONResponse({"detail": "Extraction already in progress"}, status_code=409)
+            if self.trigger_mode == "refused":
+                return JSONResponse({"detail": f"The {source} extractor refused the trigger"}, status_code=502)
+            run_id = str(uuid.uuid4())
+            now = datetime.now(UTC).isoformat()
+            self.extractions.insert(
+                0,
+                {
+                    "id": run_id,
+                    "triggered_by": record.admin_id,
+                    "status": "running",
+                    "started_at": now,
+                    "completed_at": None,
+                    "duration_seconds": None,
+                    "record_counts": None,
+                    "error_message": None,
+                    "extractor_version": None,
+                    "source": source,
+                    "created_at": now,
+                },
+            )
+            return JSONResponse({"id": run_id, "status": "running", "source": source}, status_code=202)
+
+        @app.post(catalog_admin_contract.ADMIN_DLQ_PURGE_PATH)
+        async def dlq_purge(queue: str, request: Request) -> JSONResponse:
+            """Purge a DLQ as catalog-api does: ``{queue, messages_purged}``, 404 for a name that is not one of its DLQs, 502 when RabbitMQ fails."""
+            record = self._live(request)
+            if isinstance(record, JSONResponse):
+                return record
+            if queue not in self.dlq_depths:
+                return JSONResponse({"detail": f"Unknown DLQ: {queue}"}, status_code=404)
+            self.purge_calls.append({"queue": queue, "admin": record.email})
+            self.last_dlq = queue
+            if self.purge_mode == "broker-down":
+                return JSONResponse({"detail": "RabbitMQ unreachable or purge failed"}, status_code=502)
+            purged = self.dlq_depths[queue]
+            self.dlq_depths[queue] = 0
+            return JSONResponse({"queue": queue, "messages_purged": purged})
+
+        @app.get(catalog_admin_contract.ADMIN_EXTRACTION_ANALYSIS_VERSIONS_PATH)
+        async def analysis_versions(request: Request) -> JSONResponse:
+            record = self._live(request)
+            if isinstance(record, JSONResponse):
+                return record
+            return JSONResponse(copy.deepcopy(ANALYSIS_VERSIONS))
+
+        def analysis_read(version: str, request: Request, body: dict[str, Any]) -> JSONResponse:
+            record = self._live(request)
+            if isinstance(record, JSONResponse):
+                return record
+            if version != ANALYSIS_VERSION:
+                return JSONResponse({"detail": f"Unknown extraction version: {version}"}, status_code=404)
+            return JSONResponse(copy.deepcopy(body))
+
+        @app.get(catalog_admin_contract.ADMIN_EXTRACTION_ANALYSIS_SUMMARY_PATH)
+        async def analysis_summary(version: str, request: Request) -> JSONResponse:
+            return analysis_read(version, request, ANALYSIS_SUMMARY)
+
+        @app.get(catalog_admin_contract.ADMIN_EXTRACTION_ANALYSIS_PARSING_ERRORS_PATH)
+        async def analysis_parsing_errors(version: str, request: Request) -> JSONResponse:
+            return analysis_read(version, request, ANALYSIS_PARSING_ERRORS)
 
         def stats_read(request: Request, body: dict[str, Any]) -> JSONResponse:
             record = self._live(request)
@@ -461,35 +587,60 @@ class FakeCatalogApi:
                 return record
             limit = int(request.query_params.get("limit", 5000))
             self.dlq_replay_calls.append({"queue": queue, "limit": limit})
-            if not queue.endswith(".dlq"):
+            if queue not in self.dlq_depths:
                 return JSONResponse({"detail": f"Unknown DLQ: {queue}"}, status_code=404)
+            self.last_dlq = queue
             if self.dlq_mode == "work-queue-missing":
                 return JSONResponse({"detail": "Work queue does not exist: work"}, status_code=409)
             if self.dlq_mode in {"partial", "partial-unknown", "partial-legacy"}:
-                moved = min(self.dlq_parked, 2)
-                self.dlq_parked -= moved
+                moved = min(self.dlq_depths[queue], 2)
+                self.dlq_depths[queue] -= moved
                 detail = f"RabbitMQ unreachable or replay failed after {moved} replayed; unreplayed messages remain in the DLQ"
                 if self.dlq_mode == "partial-legacy":
                     # catalog-api before the structured 502: the counts live only in the detail prose.
                     return JSONResponse({"detail": detail}, status_code=502)
                 # The current shape. remaining is null when the broker failed before the depth was read.
-                remaining = None if self.dlq_mode == "partial-unknown" else self.dlq_parked
+                remaining = None if self.dlq_mode == "partial-unknown" else self.dlq_depths[queue]
                 return JSONResponse({"detail": detail, "replayed": moved, "remaining": remaining}, status_code=502)
-            replayed = min(self.dlq_parked, limit)
-            self.dlq_parked -= replayed
-            return JSONResponse({"queue": queue, "replayed": replayed, "remaining": self.dlq_parked})
+            replayed = min(self.dlq_depths[queue], limit)
+            self.dlq_depths[queue] -= replayed
+            return JSONResponse({"queue": queue, "replayed": replayed, "remaining": self.dlq_depths[queue]})
 
         @app.post("/__fake__/dlq")
         async def set_dlq(request: Request) -> JSONResponse:
             body: dict[str, Any] = await request.json()
-            self.dlq_parked = int(body.get("parked", 0))
+            parked = int(body.get("parked", 0))
+            # Every DLQ holds ``parked`` messages, or only ``queue`` does when a test names one.
+            named = body.get("queue")
+            self.dlq_depths = {name: (parked if named in (None, name) else 0) for name in VALID_DLQ_NAMES}
+            self.last_dlq = None
             self.dlq_mode = str(body.get("mode", "ok"))
             self.dlq_replay_calls = []
-            return JSONResponse({"parked": self.dlq_parked, "mode": self.dlq_mode})
+            return JSONResponse({"parked": parked, "mode": self.dlq_mode})
+
+        @app.post("/__fake__/actions")
+        async def set_actions(request: Request) -> JSONResponse:
+            """Reset the recorded triggers, purges and runs, and choose how each ends (trigger ``ok|busy|refused``, purge ``ok|broker-down``)."""
+            body: dict[str, Any] = await request.json()
+            self.extractions = []
+            self.trigger_calls = []
+            self.purge_calls = []
+            self.trigger_mode = str(body.get("trigger_mode", "ok"))
+            self.purge_mode = str(body.get("purge_mode", "ok"))
+            return JSONResponse({"trigger_mode": self.trigger_mode, "purge_mode": self.purge_mode})
+
+        @app.get("/__fake__/actions")
+        async def actions() -> JSONResponse:
+            return JSONResponse({"triggers": self.trigger_calls, "purges": self.purge_calls, "parked": self._parked()})
 
         @app.get("/__fake__/dlq-replays")
         async def dlq_replays() -> JSONResponse:
-            return JSONResponse({"calls": self.dlq_replay_calls, "parked": self.dlq_parked})
+            return JSONResponse({"calls": self.dlq_replay_calls, "parked": self._parked()})
+
+        @app.get("/__fake__/dlq-depths")
+        async def dlq_depths() -> JSONResponse:
+            """How many messages each DLQ holds now: what the demo console reads in place of a broker."""
+            return JSONResponse(dict(self.dlq_depths))
 
         @app.post("/__fake__/audit")
         async def set_audit(request: Request) -> JSONResponse:
@@ -527,3 +678,8 @@ class FakeCatalogApi:
 def create_app() -> FastAPI:
     """Uvicorn factory for the browser suite's standalone fake catalog-api."""
     return FakeCatalogApi().app
+
+
+def create_demo_app() -> FastAPI:
+    """Uvicorn factory for ``just dev``: the fake holding the dead-letter messages the demo console reports."""
+    return FakeCatalogApi(dlq_depths=DEMO_DLQ_DEPTHS).app

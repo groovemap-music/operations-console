@@ -10,17 +10,27 @@ starts and names through ``API_HOST`` / ``API_PORT``.
 
 import asyncio
 import contextlib
+import os
 from collections.abc import AsyncGenerator, Callable  # noqa: TC003  # FastAPI resolves lifespan annotations at runtime.
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import patch
 
+import httpx
 from fastapi import FastAPI  # noqa: TC002  # FastAPI resolves lifespan annotations at runtime.
 from fastapi.responses import JSONResponse
 
-from dashboard import __version__
+from dashboard import __version__, history
 from dashboard import dashboard as console
-from dashboard.catalog_contract import DISCOGS_EXCHANGE_PREFIX, MUSICBRAINZ_EXCHANGE_PREFIX
+from dashboard.catalog_contract import (
+    CONSUMER_SOURCES,
+    DISCOGS_EXCHANGE_PREFIX,
+    MUSICBRAINZ_EXCHANGE_PREFIX,
+    dead_letter_queue_name,
+    entity_types,
+    queue_name,
+)
 from dashboard.config import DashboardConfig
 from dashboard.dashboard import DashboardApp
 from dashboard.platform_health import GROUP_APPLICATIONS, GROUP_DATA, GROUP_OBSERVABILITY, JobStatus, PlatformService
@@ -53,10 +63,105 @@ _QUEUE_READINGS: dict[str, list[tuple[str, int, int, int, float, float]]] = {
 }
 
 
+# The demo (``just dev``) reports every queue the matrix lists and every dead-letter queue, built from the
+# catalog-events contract's consumers and entities rather than a hand list. Work-queue depths are fixed;
+# each DLQ's depth is read from the demo's fake catalog-api, so a purge or replay moves it.
+DEMO_DLQ = dead_letter_queue_name("graphinator", "artists")
+
+
+def _demo_source(prefix: str) -> str:
+    return "discogs" if prefix == DISCOGS_EXCHANGE_PREFIX else "musicbrainz"
+
+
+def _demo_queues(prefix: str, depths: dict[str, int]) -> list[tuple[str, int, int, int, int, float, float]]:
+    """Every work queue and DLQ of one pipeline as ``(name, messages, ready, unacked, consumers, rate, ack)``."""
+    source = _demo_source(prefix)
+    readings = []
+    position = 0
+    for consumer, info in CONSUMER_SOURCES.items():
+        if info["source"] != source:
+            continue
+        for entity in entity_types(source):
+            position += 1
+            ready = 2 + (position * 7) % 23
+            readings.append((queue_name(consumer, entity), ready + 1, ready, 1, 1, 0.5 + position / 10, 0.4 + position / 10))
+            dlq = dead_letter_queue_name(consumer, entity)
+            readings.append((dlq, depths.get(dlq, 0), depths.get(dlq, 0), 0, 0, 0.0, 0.0))
+    return readings
+
+
+_HISTORY_POINTS = 12
+_HISTORY_QUEUES = (
+    (f"{DISCOGS_EXCHANGE_PREFIX}-graphinator-artists", 10.0),
+    (f"{DISCOGS_EXCHANGE_PREFIX}-tableinator-artists", 8.0),
+    (DEMO_DLQ, 12.0),
+)
+_HISTORY_TARGETS = (("catalog-api", 1.0, 12.0), ("neo4j", 1.0, 8.0), ("postgresql", 0.995, 5.0))
+
+
+def _matrix(metric: dict[str, str], start: float, end: float, value: float) -> dict[str, Any]:
+    """One range-query series: ``_HISTORY_POINTS`` samples spread over the span, gently varying around ``value``."""
+    step = (end - start) / (_HISTORY_POINTS - 1)
+    return {"metric": metric, "values": [[start + i * step, str(value * (0.9 + 0.2 * (i % 3) / 2))] for i in range(_HISTORY_POINTS)]}
+
+
+def fixture_victoria_metrics(request: httpx.Request) -> httpx.Response:
+    """A small, fixed VictoriaMetrics: the answers ``dashboard.history`` needs to draw Queue Trends and System Health.
+
+    It answers the same two routes the console runs PromQL against (``/api/v1/query_range`` and ``/api/v1/query``)
+    with the fields the real queries select; it is chosen by the query text, so a reshaped query fails loudly here
+    instead of drawing an empty chart.
+    """
+    params = request.url.params
+    query = params.get("query", "")
+    result: list[dict[str, Any]] | None = None
+    if request.url.path == "/api/v1/query_range":
+        start, end = float(params["start"]), float(params["end"])
+        queue_fields = {
+            "rabbitmq_queue_messages_ready{": 0.6,
+            "rabbitmq_queue_messages_unacked{": 0.2,
+            "rabbitmq_queue_messages{": 1.0,
+            "rabbitmq_queue_consumers{": 0.1,
+            "rabbitmq_detailed_queue_exchange_messages_published_total{": 0.05,
+            "rabbitmq_detailed_queue_messages_acked_total{": 0.04,
+        }
+        scale = next((factor for needle, factor in queue_fields.items() if needle in query), None)
+        if scale is not None:
+            floor = 1.0 if "consumers" in query else 0.0
+            result = [_matrix({"queue": name}, start, end, max(base * scale, floor)) for name, base in _HISTORY_QUEUES]
+        elif "histogram_quantile" in query:
+            quantile = 0.5 if "(0.5," in query else 0.95 if "(0.95," in query else 0.99
+            result = [_matrix({}, start, end, 20.0 * quantile + 10)]
+        elif query.startswith("sum by (target) (increase"):
+            result = [_matrix({"target": name}, start, end, availability) for name, availability, _ms in _HISTORY_TARGETS]
+        elif query.startswith("1000 * sum by (target)"):
+            result = [_matrix({"target": name}, start, end, ms / 1000) for name, _availability, ms in _HISTORY_TARGETS]
+    elif request.url.path == "/api/v1/query":
+        now = float(params.get("time", "0"))
+        labels = {"service_name": "catalog-api", "http_route": "/api/admin/storage"}
+        value = (
+            240.0
+            if query.startswith("topk")
+            else 6.0
+            if "5.." in query
+            else (35.0 if "(0.99" in query else 18.0)
+            if "histogram_quantile" in query
+            else None
+        )
+        if value is not None:
+            result = [{"metric": labels, "value": [now, str(value)]}]
+    if result is None:
+        # A query the history module starts sending that no branch above answers: say so instead of drawing an empty chart.
+        return httpx.Response(
+            400, json={"status": "error", "error": "the fixture store has no answer for this query", "query": query, "path": request.url.path}
+        )
+    return httpx.Response(200, json={"status": "success", "data": {"resultType": "matrix", "result": result}})
+
+
 class MockDashboardApp(DashboardApp):
     """The real dashboard aggregation and broadcast loop over fixed collector readings."""
 
-    def __init__(self, include_musicbrainz: bool = True, parked_marker: bool = False, include_discogs: bool = True) -> None:
+    def __init__(self, include_musicbrainz: bool = True, parked_marker: bool = False, include_discogs: bool = True, demo: bool = False) -> None:
         """Initialise without reading datastore configuration from the environment.
 
         ``include_musicbrainz`` / ``include_discogs`` False: none of that pipeline's services answers, so it is down.
@@ -71,6 +176,7 @@ class MockDashboardApp(DashboardApp):
         self.include_musicbrainz = include_musicbrainz
         self.include_discogs = include_discogs
         self.parked_marker = parked_marker
+        self.demo = demo
 
     def age_awaiting_marker(self) -> int:
         """Move every expected wait's start back by the bound, so the next reading finds it lapsed.
@@ -121,12 +227,36 @@ class MockDashboardApp(DashboardApp):
                     progress=None,
                     error=None if deployed else "not deployed",
                     awaiting_extraction_complete=["artists"] if self.parked_marker and name == "graphinator" else None,
+                    extraction_progress=self._demo_extraction_progress(name),
                 )
             )
         return statuses
 
+    def _demo_extraction_progress(self, service: str) -> dict[str, int] | None:
+        """The demo's extractors report per-type counts and their total, so the matrix's Total records reads a number."""
+        if not self.demo or service not in {"extractor-discogs", "extractor-musicbrainz"}:
+            return None
+        counts = {entity: 1000 * (position + 1) for position, entity in enumerate(entity_types(service.removeprefix("extractor-")))}
+        return {**counts, "total": sum(counts.values())}
+
     async def get_queue_info(self, prefix: str) -> list[console.QueueInfo] | None:
-        """Fixed queue readings for the pipeline behind ``prefix``."""
+        """Fixed queue readings for the pipeline behind ``prefix``; the demo's dead-letter depths come from its fake catalog-api."""
+        if self.demo:
+            depths = await self._read_demo_dlq_depths()
+            if depths is None:
+                return None
+            return [
+                console.QueueInfo(
+                    name=name,
+                    messages=messages,
+                    messages_ready=ready,
+                    messages_unacknowledged=unacked,
+                    consumers=consumers,
+                    message_rate=rate,
+                    ack_rate=ack,
+                )
+                for name, messages, ready, unacked, consumers, rate, ack in _demo_queues(prefix, depths)
+            ]
         return [
             console.QueueInfo(
                 name=name,
@@ -139,6 +269,17 @@ class MockDashboardApp(DashboardApp):
             )
             for name, messages, ready, unacked, rate, ack in _QUEUE_READINGS.get(prefix, [])
         ]
+
+    async def _read_demo_dlq_depths(self) -> dict[str, int] | None:
+        """How many messages each DLQ holds, asked of the fake catalog-api in place of a broker; None when it does not answer."""
+        url = f"http://{os.environ.get('API_HOST', '127.0.0.1')}:{os.environ.get('API_PORT', '8004')}/__fake__/dlq-depths"
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                response = await client.get(url)
+                response.raise_for_status()
+                return {str(name): int(count) for name, count in response.json().items()}
+        except httpx.HTTPError, ValueError:
+            return None
 
     async def get_platform_health(self) -> list[PlatformService]:
         """One healthy service per group; nothing is probed."""
@@ -162,17 +303,25 @@ class MockDashboardApp(DashboardApp):
 
 
 def _lifespan(
-    include_musicbrainz: bool, parked_marker: bool = False, include_discogs: bool = True
+    include_musicbrainz: bool, parked_marker: bool = False, include_discogs: bool = True, demo: bool = False
 ) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         previous = console.dashboard
-        console.dashboard = MockDashboardApp(include_musicbrainz=include_musicbrainz, parked_marker=parked_marker, include_discogs=include_discogs)
+        console.dashboard = MockDashboardApp(
+            include_musicbrainz=include_musicbrainz, parked_marker=parked_marker, include_discogs=include_discogs, demo=demo
+        )
+        # History answers from a small fixed store, unless a test already installed its own.
+        own_history = history._transport is None
+        if own_history:
+            history._transport = httpx.MockTransport(fixture_victoria_metrics)
         await console.dashboard.startup()
         await console.session_gate.start()
         try:
             yield
         finally:
+            if own_history:
+                history._transport = None
             await console.session_gate.aclose()
             await console.dashboard.shutdown()
             console.dashboard = previous
@@ -180,7 +329,7 @@ def _lifespan(
     return lifespan
 
 
-def create_test_app(include_musicbrainz: bool = True, parked_marker: bool = False, include_discogs: bool = True) -> FastAPI:
+def create_test_app(include_musicbrainz: bool = True, parked_marker: bool = False, include_discogs: bool = True, demo: bool = False) -> FastAPI:
     """Create the console app with the production routes and a fixed metrics source."""
     app = console.ConsoleApp(
         docs_url=None,
@@ -189,7 +338,7 @@ def create_test_app(include_musicbrainz: bool = True, parked_marker: bool = Fals
         title="GrooveMap Operations Console",
         version=__version__,
         default_response_class=JSONResponse,
-        lifespan=_lifespan(include_musicbrainz, parked_marker, include_discogs),
+        lifespan=_lifespan(include_musicbrainz, parked_marker, include_discogs, demo),
     )
     app.add_exception_handler(SessionRejected, session_rejected_handler)
 
@@ -223,3 +372,8 @@ def create_test_app_with_both_pipelines_down() -> FastAPI:
 def create_test_app_with_parked_marker() -> FastAPI:
     """Create the console test app at the end of a load: ``artists`` consumers cancelled, marker queued."""
     return create_test_app(parked_marker=True)
+
+
+def create_demo_app() -> FastAPI:
+    """The app ``just dev`` serves: the suite's readings plus every matrix queue and one dead-letter queue with messages."""
+    return create_test_app(demo=True)

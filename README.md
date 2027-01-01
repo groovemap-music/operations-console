@@ -30,7 +30,9 @@ Prerequisites are pinned in `.mise.toml`. Python dependencies are locked in `uv.
 just dev
 ```
 
-It builds the CSS, then serves the console at `http://localhost:8003` over fixed service, queue, and database readings, with an in-memory stand-in for `catalog-api` on another localhost port. It prints the URL and the fixture sign-in, `admin@example.com` / `correct-horse-battery`. No Neo4j, PostgreSQL, RabbitMQ, or `catalog-api` is needed. `just dev --port <port>` picks another console port; the fake `catalog-api`'s test controls (for example `POST /__fake__/outage` with `{"enabled": true}`) are under `/__fake__/`. Press Ctrl-C to stop both servers. These are the same servers the browser suite runs (`tests/dashboard_test_app.py`, `tests/fake_catalog_api.py`).
+It builds the CSS, then serves the console at `http://localhost:8003` over fixed service, queue, and database readings, with an in-memory stand-in for `catalog-api` on another localhost port. It prints the URL and the fixture sign-in, `admin@example.com` / `correct-horse-battery`. No Neo4j, PostgreSQL, RabbitMQ, or `catalog-api` is needed.
+
+What the demo shows: the Overview with every queue of both pipelines reported, a record total for each extractor, and one dead-letter queue with 12 messages and another with 3; Queue Trends and System Health drawn from a small fixed history; and Extraction Analysis with one report. Trigger, purge, and replay all work, against stand-ins rather than a stack: a trigger adds a running run to Extraction History, and a purge or replay moves that dead-letter queue's count on the Overview, DLQ Management, and the attention bar within a couple of seconds. Nothing is sent to a real extractor or broker, and restarting `just dev` resets the counts. `just dev --port <port>` picks another console port; the fake `catalog-api`'s test controls (for example `POST /__fake__/outage` with `{"enabled": true}`) are under `/__fake__/`. Press Ctrl-C to stop both servers. These are the same servers the browser suite runs (`tests/dashboard_test_app.py`, `tests/fake_catalog_api.py`).
 
 Run `just check` before proposing a change.
 

@@ -1257,7 +1257,7 @@ class TestCookieSession:
         for path in DATA_ROUTES:
             assert client.get(path).status_code == 200, path
         # The fake answers 200 only for a live bearer, so this proves the proxy attached it.
-        assert client.get("/admin/api/extractions").json() == {"extractions": []}
+        assert client.get("/admin/api/extractions").json() == {"extractions": [], "total": 0, "offset": 0, "limit": 50}
         ticket = client.post("/api/ws-ticket", headers=CONSOLE)
         assert ticket.status_code == 200
         with client.websocket_connect(f"/ws?ticket={ticket.json()['ticket']}") as websocket:
