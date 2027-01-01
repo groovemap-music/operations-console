@@ -149,7 +149,7 @@ describe('DLQ Management: each queue\'s depth', () => {
 
     it('puts the message count and the reading\'s time in the Purge confirm', async () => {
         announce({ reading: reading(), stale: false });
-        app.authFetch = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ purged: 12 }) }));
+        app.authFetch = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ queue: ARTISTS, messages_purged: 12 }) }));
         await app.purgeDlq(ARTISTS);
         const text = globalThis.confirm.mock.calls[0][0];
         expect(text).toContain(`Purge ${ARTISTS}?`);
@@ -158,6 +158,22 @@ describe('DLQ Management: each queue\'s depth', () => {
         expect(text).toContain('permanently deletes');
         expect(app.authFetch).toHaveBeenCalledWith(`/admin/api/dlq/purge/${ARTISTS}`, { method: 'POST' });
         expect(refresh).toHaveBeenCalledOnce();
+    });
+
+    it('reports the count catalog-api answers in messages_purged', async () => {
+        announce({ reading: reading(), stale: false });
+        app.showToast = vi.fn();
+        app.authFetch = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ queue: ARTISTS, messages_purged: 12 }) }));
+        await app.purgeDlq(ARTISTS);
+        expect(app.showToast).toHaveBeenCalledWith(`Purged 12 message(s) from ${ARTISTS}`, 'success');
+    });
+
+    it('says a purge ran without a count rather than claiming 0', async () => {
+        announce({ reading: reading(), stale: false });
+        app.showToast = vi.fn();
+        app.authFetch = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ queue: ARTISTS }) }));
+        await app.purgeDlq(ARTISTS);
+        expect(app.showToast).toHaveBeenCalledWith(`${ARTISTS} was purged; catalog-api did not say how many messages it held`, 'success');
     });
 
     it('puts the message count in the Replay confirm', async () => {
