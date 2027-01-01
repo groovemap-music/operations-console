@@ -279,6 +279,36 @@ describe('admin.js owns the session', () => {
         expect(events).toContainEqual({ name: 'console:authenticated', detail: { session: 2 } });
     });
 
+    it.each([
+        ['http:', ['plain HTTP', 'SESSION_COOKIE_SECURE=false', 'Use HTTPS', 'trust', 'password and the session can be read']],
+        ['https:', ['allows cookies for this site']],
+    ])('says the browser did not keep the session cookie after a login over %s', async (protocol, expected) => {
+        const fetchMock = installFetch({
+            '/api/session': () => NO_SESSION(),
+            '/admin/api/login': () => jsonResponse(200, { expires_in: 3600 }),
+        });
+        const app = new classes.AdminDashboard();
+        app.pageProtocol = () => protocol;
+        await flush();
+        document.getElementById('login-email').value = 'ops@example.com';
+        document.getElementById('login-password').value = 'secret';
+
+        await app.login();
+        await flush();
+
+        expect(fetchMock.mock.calls.filter(([url]) => url === '/admin/api/login')).toHaveLength(1);
+        expect(visible('login-view')).toBe(true);
+        const reason = document.getElementById('login-reason');
+        expect(reason.dataset.reason).toBe('cookie-dropped');
+        expect(reason.textContent).toContain('did not keep the session cookie');
+        for (const text of expected) expect(reason.textContent).toContain(text);
+        expect(reason.textContent).not.toContain('expired');
+        if (protocol === 'https:') {
+            expect(reason.textContent).not.toContain('SESSION_COOKIE_SECURE');
+            expect(reason.textContent).not.toContain('plain HTTP');
+        }
+    });
+
     it('reports a mid-use check that finds no cookie at all as an ended session', async () => {
         vi.useFakeTimers();
         let sessionStatus = 200;

@@ -109,9 +109,14 @@ const SESSION_END_MESSAGES = {
     'console-unreachable': 'The operations console could not be reached. This page resumes by itself once it is back.',
 };
 
+// After a sign-in the console accepted, a session check found no cookie: the browser did not
+// keep it. The page knows how it was reached, so it names the cause only when it is known.
+const COOKIE_DROPPED_HTTP = 'Signed in, but this browser did not keep the session cookie, because this page was reached over plain HTTP and the console\'s session cookie is Secure. Use HTTPS. Only on a network you trust, set SESSION_COOKIE_SECURE=false on the console: over plain HTTP the password and the session can be read on the network.';
+const COOKIE_DROPPED_HTTPS = 'Signed in, but this browser did not keep the session cookie. Check that the browser allows cookies for this site, then sign in again.';
+
 // Reasons after which the session is over: the console has cleared its cookie (or is retried
 // until it does). After an outage the session may still be live, so the cookie is kept.
-const SESSION_DISCARD_REASONS = new Set(['signed-out', 'signed-out-unconfirmed', 'missing', 'invalid']);
+const SESSION_DISCARD_REASONS = new Set(['signed-out', 'signed-out-unconfirmed', 'missing', 'invalid', 'cookie-dropped']);
 
 // Outages, not endings: the login form asks the console again this often, by itself, and
 // resumes the session as soon as it is confirmed, without a reload.
@@ -808,6 +813,10 @@ class AdminInteractions {
 
     // ─── View switching ──────────────────────────────────────────────────────
 
+    pageProtocol() {
+        return window.location.protocol;
+    }
+
     showLogin(reason = null) {
         const wasSignedIn = this.signedIn;
         this.signedIn = false;
@@ -823,7 +832,9 @@ class AdminInteractions {
         if (wasSignedIn) this.showTwoFactor(false);
         const reasonEl = document.getElementById('login-reason');
         if (reasonEl) {
-            const message = reason ? (SESSION_END_MESSAGES[reason] || SESSION_END_MESSAGES.invalid) : '';
+            const message = reason === 'cookie-dropped'
+                ? (this.pageProtocol() === 'http:' ? COOKIE_DROPPED_HTTP : COOKIE_DROPPED_HTTPS)
+                : reason ? (SESSION_END_MESSAGES[reason] || SESSION_END_MESSAGES.invalid) : '';
             reasonEl.textContent = message;
             reasonEl.dataset.reason = reason || '';
             reasonEl.style.display = message ? 'block' : 'none';
@@ -906,7 +917,9 @@ class AdminInteractions {
     }
 
     // On first load no session at all is not an ending: the login form shows without a reason.
-    async resumeSession(initial = false) {
+    // `afterLogin`: the console just accepted a sign-in, so a session check that finds no cookie
+    // means the browser refused to keep it (a Secure cookie over plain HTTP), not an expiry.
+    async resumeSession(initial = false, afterLogin = false) {
         const generation = this.sessionGeneration;
         const result = await this.checkSession();
         if (generation !== this.sessionGeneration) return;
@@ -914,6 +927,8 @@ class AdminInteractions {
             this.showPanel(result.session);
         } else if (initial && result.reason === 'missing') {
             this.showLogin();
+        } else if (afterLogin && result.reason === 'missing') {
+            this.endSession('cookie-dropped');
         } else {
             this.endSession(result.reason);
         }
@@ -1102,7 +1117,7 @@ class AdminInteractions {
                 localStorage.removeItem(SIGNOUT_PENDING_KEY);
                 document.getElementById('login-password').value = '';
                 this.showTwoFactor(false);
-                await this.resumeSession();
+                await this.resumeSession(false, true);
                 return;
             }
             const err = await response.json().catch(() => ({}));

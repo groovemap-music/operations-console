@@ -8,7 +8,9 @@ replaying and purging dead-letter queues, and reviewing history and audit record
 ## Quick start
 
 1. Create an admin account (next section).
-2. Open `http://<host>:8003` and sign in.
+2. Open `http://<host>:8003` and sign in. Use HTTPS if you can: over plain HTTP from another host
+   the browser drops the session cookie, and the form says so (see
+   [Signing in](#signing-in-to-the-console)).
 3. Read the **Overview** tab first. The attention bar under the header lists anything that needs you.
 
 ## The tabs
@@ -68,9 +70,11 @@ the wait when `catalog-api` gives one. The admin login takes only the 6-digit co
 code (needs `catalog-api` v0.19.0 or later). Admins without two-factor login sign in as before.
 
 The session cookie is `Secure` by default, so the browser keeps it only over HTTPS or on
-`http://localhost` (Chromium and Firefox; Safari refuses it there too). To sign in over plain
-HTTP from another host, or from Safari on `localhost`, the deployment must set
-`SESSION_COOKIE_SECURE=false`; otherwise sign-in returns straight to the login form. See
+`http://localhost` (Chromium and Firefox; Safari refuses it there too). Put the console behind
+HTTPS. If you cannot, and only on a network you trust, set `SESSION_COOKIE_SECURE=false` to sign
+in over plain HTTP from another host, or from Safari on `localhost`: over plain HTTP the password
+and the session can be read on the network. Without either, sign-in returns to the login form,
+which says the browser did not keep the session cookie. See
 [configuration](configuration.md#admin-session-cookie-and-reverse-proxies).
 
 Every data route (`/api/metrics`, `/api/services`, `/api/queues`, `/api/databases`,

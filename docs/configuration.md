@@ -166,7 +166,8 @@ Behind a reverse proxy:
 
 - **HTTPS.** A proxy that terminates TLS needs no console setting: the cookie is `Secure` by
   default. Reaching the console over plain HTTP on any host but `localhost` needs
-  `SESSION_COOKIE_SECURE=false`. Without it the browser drops the cookie, so sign-in seems to
+  `SESSION_COOKIE_SECURE=false`, which lets the password and the session be read on the network:
+  prefer HTTPS, and use it only on a network you trust. Without it the browser drops the cookie, so sign-in seems to
   work, then the login form comes straight back.
 - **Headers.** Pass `Cookie` and `Set-Cookie` through unchanged: do not rename the cookie or
   rewrite its path or attributes. Also pass the `X-GrooveMap-Console`, `Sec-Fetch-Site`,
