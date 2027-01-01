@@ -57,6 +57,7 @@ from dashboard.platform_health import (
     embeddings_job,
     embeddings_silent,
     embeddings_unreadable,
+    plain_cause,
     poll_platform,
     unmonitored_jobs,
 )
@@ -769,7 +770,9 @@ class DashboardApp:
                 return ServiceStatus(name=name, status="unknown", last_seen=None, current_task=None, progress=None, error=message)
             except Exception as error:
                 poll.failed(error)
-                return ServiceStatus(name=name, status="unknown", last_seen=None, current_task=None, progress=None, error=str(error))
+                return ServiceStatus(
+                    name=name, status="unknown", last_seen=None, current_task=None, progress=None, error=plain_cause(error) or str(error)
+                )
 
     async def get_service_statuses(self, service_configs: list[tuple[str, str]]) -> list[ServiceStatus]:
         """Poll the services at once through the shared client; the readings keep configuration order."""

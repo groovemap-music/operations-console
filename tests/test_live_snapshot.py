@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -263,6 +264,13 @@ class TestBoundedPolls:
         client = Mock(get=AsyncMock(side_effect=_hang))
         status = await asyncio.wait_for(console.DashboardApp._poll_service(client, "tableinator", "http://tableinator:8002/health"), 2.0)
         assert (status.status, status.error) == ("unknown", f"no answer within {DEADLINE:g}s")
+
+    @pytest.mark.asyncio
+    async def test_a_service_whose_name_does_not_resolve_says_so_in_plain_words(self) -> None:
+        resolver = httpx.ConnectError("[Errno 8] nodename nor servname provided, or not known")
+        client = Mock(get=AsyncMock(side_effect=resolver))
+        status = await console.DashboardApp._poll_service(client, "tableinator", "http://tableinator:8002/health")
+        assert (status.status, status.error) == ("unknown", "host name not found")
 
     @pytest.mark.asyncio
     async def test_a_broker_scrape_that_never_answers_is_unavailable_by_its_deadline(self) -> None:

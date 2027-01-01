@@ -54,7 +54,7 @@ describe('Extraction Analysis: failed loads', () => {
         const app = makeAdmin(routes);
         await app.fetchExtractionAnalysisVersions();
         expect(err().style.display).toBe('flex');
-        expect(msg()).toBe('Not Found');
+        expect(msg()).toBe('Extraction versions could not be loaded: catalog-api answered 404');
         expect(label()).toBe('Retry');
 
         routes['/versions'] = reply(200, { versions: [] });
@@ -71,10 +71,10 @@ describe('Extraction Analysis: failed loads', () => {
     });
 
     it('shows the error when the versions fetch throws', async () => {
-        const app = makeAdmin({ '/versions': new Error('network') });
+        const app = makeAdmin({ '/versions': Object.assign(new Error('network'), { unreachable: true }) });
         await app.fetchExtractionAnalysisVersions();
         expect(err().style.display).toBe('flex');
-        expect(msg()).toBe('Failed to load versions');
+        expect(msg()).toBe('Extraction versions could not be loaded: could not reach the console server');
     });
 
     it('shows the error when the report summary is not OK or the fetch throws', async () => {
@@ -84,13 +84,13 @@ describe('Extraction Analysis: failed loads', () => {
         sel.value = 'v1';
         await app._eaLoadReport();
         expect(err().style.display).toBe('flex');
-        expect(msg()).toBe('catalog-api unreachable');
+        expect(msg()).toBe('Extraction analysis report could not be loaded: catalog-api answered 502');
 
-        const app2 = makeAdmin({ '/summary': new Error('network') });
+        const app2 = makeAdmin({ '/summary': Object.assign(new Error('network'), { unreachable: true }) });
         const sel2 = document.getElementById('ea-version-select');
         sel2.append(new Option('v1', 'v1'));
         sel2.value = 'v1';
         await app2._eaLoadReport();
-        expect(msg()).toBe('Failed to load the report');
+        expect(msg()).toBe('Extraction analysis report could not be loaded: could not reach the console server');
     });
 });

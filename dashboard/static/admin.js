@@ -317,6 +317,27 @@ function _shortQueueName(name) {
     return name.replace(/^groovemap-/, '');
 }
 
+// What a failed read says: what could not be loaded and the service's status, never the
+// upstream body. `status` is the HTTP status, or null when the console server was not reached.
+const LOAD_UNREACHABLE = 'could not reach the console server';
+const LOAD_UNREADABLE = 'the answer could not be read';
+function _loadFailure(what, status, source = 'catalog-api') {
+    return `${what} could not be loaded: ${source} answered ${status}`;
+}
+
+// Why a read threw: the fetch itself failed (authFetch marks it `unreachable`), or the server answered
+// and the answer could not be read or drawn. null for an expired session: authFetch has already ended
+// it and the sign-in page says why, so no load error and no toast is shown.
+function _caughtCause(error) {
+    if (error?.sessionExpired) return null;
+    return error?.unreachable ? LOAD_UNREACHABLE : LOAD_UNREADABLE;
+}
+
+function _caughtFailure(what, error) {
+    const cause = _caughtCause(error);
+    return cause === null ? null : `${what} could not be loaded: ${cause}`;
+}
+
 function _emptyRow(colSpan, message) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
@@ -657,6 +678,12 @@ class AdminInteractions {
         if (storageRefreshBtn) {
             storageRefreshBtn.addEventListener('click', () => this.fetchStorage());
         }
+
+        const historyRetryBtn = document.getElementById('history-retry-btn');
+        if (historyRetryBtn) historyRetryBtn.addEventListener('click', () => this.loadExtractions());
+
+        const syncRetryBtn = document.getElementById('sync-retry-btn');
+        if (syncRetryBtn) syncRetryBtn.addEventListener('click', () => this.fetchSyncActivity());
 
         const qtRefreshBtn = document.getElementById('qt-refresh-btn');
         if (qtRefreshBtn) {
@@ -1176,10 +1203,16 @@ class AdminInteractions {
     async authFetch(url, options = {}) {
         const generation = this.sessionGeneration;
         const headers = { ...CONSOLE_REQUEST_HEADERS, ...options.headers };
-        const response = await fetch(url, { ...options, headers });
+        let response;
+        try {
+            response = await fetch(url, { ...options, headers });
+        } catch (error) {
+            error.unreachable = true;
+            throw error;
+        }
         if (response.status === 401) {
             if (this.ownsSession(generation)) this.endSession('invalid');
-            throw new Error('Session expired');
+            throw Object.assign(new Error('Session expired'), { sessionExpired: true });
         }
         return response;
     }
@@ -1190,12 +1223,17 @@ class AdminExtractions extends AdminInteractions {
     async loadExtractions() {
         try {
             const response = await this.authFetch('/admin/api/extractions');
-            if (!response.ok) return;
+            if (!response.ok) {
+                this._failHistory(_loadFailure('Extraction history', response.status));
+                return;
+            }
 
             const data = await response.json();
             const extractions = data.extractions || [];
             const historyBody = document.getElementById('history-body');
             const emptyMsg = document.getElementById('history-empty');
+            if (historyBody) delete historyBody.dataset.loadFailed;
+            this._showInlineErrorState('history-error', 'history-error-msg', null);
 
             if (extractions.length === 0) {
                 historyBody.replaceChildren();
@@ -1254,9 +1292,32 @@ class AdminExtractions extends AdminInteractions {
             historyBody.replaceChildren(...rows);
 
             this._setExtractionStatus(extractions[0].status || 'unknown');
-        } catch {
-            // Silently fail — will retry on next auto-refresh
+        } catch (error) {
+            const message = _caughtFailure('Extraction history', error);
+            if (message) this._failHistory(message);
         }
+    }
+
+    // A failed history read is said out loud, with a Retry. Rows already on the page stay (they are
+    // the last reading); an empty table takes the message so it never looks like "no runs".
+    _failHistory(message) {
+        this._showInlineErrorState('history-error', 'history-error-msg', message);
+        const body = document.getElementById('history-body');
+        if (!body) return;
+        if (body.children.length > 0 && body.dataset.loadFailed !== '1') return;
+        body.replaceChildren(_emptyRow(6, message));
+        body.dataset.loadFailed = '1';
+        const emptyMsg = document.getElementById('history-empty');
+        if (emptyMsg) emptyMsg.style.display = 'none';
+    }
+
+    _showInlineErrorState(errorId, msgId, message) {
+        const errorEl = document.getElementById(errorId);
+        if (message === null) {
+            if (errorEl) errorEl.style.display = 'none';
+            return;
+        }
+        this._showInlineError(errorEl, document.getElementById(msgId), message);
     }
 
     // The Extraction Control badge reads "Unknown" (the markup's) until the run history answers;
@@ -1318,8 +1379,9 @@ class AdminExtractions extends AdminInteractions {
                 const err = await response.json().catch(() => ({}));
                 this.showFailureToast(`Trigger of ${source} extraction`, err.detail, response.status);
             }
-        } catch {
-            this.showFailureToast(`Trigger of ${source} extraction`, 'could not reach the console server');
+        } catch (error) {
+            const cause = _caughtCause(error);
+            if (cause) this.showFailureToast(`Trigger of ${source} extraction`, cause);
         } finally {
             delete triggerBtn.dataset.busy;
             triggerBtn.disabled = this.readOnly;
@@ -1501,8 +1563,9 @@ class AdminQueues extends AdminExtractions {
                 const err = await response.json().catch(() => ({}));
                 this.showFailureToast(`Purge of ${queue}`, err.detail, response.status);
             }
-        } catch {
-            this.showFailureToast(`Purge of ${queue}`, 'could not reach the console server');
+        } catch (error) {
+            const cause = _caughtCause(error);
+            if (cause) this.showFailureToast(`Purge of ${queue}`, cause);
         }
         this.refreshQueueCounts();
     }
@@ -1537,8 +1600,9 @@ class AdminQueues extends AdminExtractions {
             } else {
                 this.showFailureToast(`Replay of ${queue}`, body.detail, response.status);
             }
-        } catch {
-            this.showToast('Connection error', 'error');
+        } catch (error) {
+            const cause = _caughtCause(error);
+            if (cause) this.showFailureToast(`Replay of ${queue}`, cause);
         }
         this.refreshQueueCounts();
     }
@@ -1574,8 +1638,6 @@ class AdminQueues extends AdminExtractions {
 // The tables each tab fills from one upstream call: [body id, column count].
 const USER_TABLES = [['registrations-body', 3]];
 const STORAGE_TABLES = [['neo4j-nodes-body', 2], ['neo4j-rels-body', 2], ['postgres-tables-body', 4], ['valkey-keys-body', 2]];
-const LOAD_UNREACHABLE = 'could not reach the console server';
-
 class AdminServices extends AdminQueues {
 
     // A failed read says what failed and by whom: the service name and status only, never the
@@ -1642,8 +1704,9 @@ class AdminServices extends AdminQueues {
                     }));
                 }
             }
-        } catch {
-            this._failLoad(USER_TABLES, errorEl, errorMsgEl, 'User statistics', LOAD_UNREACHABLE);
+        } catch (error) {
+            const cause = _caughtCause(error);
+            if (cause) this._failLoad(USER_TABLES, errorEl, errorMsgEl, 'User statistics', cause);
         } finally {
             if (loadingEl) loadingEl.style.display = 'none';
         }
@@ -1652,9 +1715,13 @@ class AdminServices extends AdminQueues {
     async fetchSyncActivity() {
         try {
             const response = await this.authFetch('/admin/api/users/sync-activity');
-            if (!response.ok) return;
+            if (!response.ok) {
+                this._showInlineErrorState('sync-error', 'sync-error-msg', _loadFailure('Sync activity', response.status));
+                return;
+            }
 
             const data = await response.json();
+            this._showInlineErrorState('sync-error', 'sync-error-msg', null);
             const w7 = data['7d'] || {};
             const w30 = data['30d'] || {};
 
@@ -1666,8 +1733,9 @@ class AdminServices extends AdminQueues {
 
             this._setText('stat-failure-rate-7d', w7.failure_rate != null ? `${w7.failure_rate.toFixed(1)}%` : '—');
             this._setText('stat-failure-rate-30d-label', w30.failure_rate != null ? `30d: ${w30.failure_rate.toFixed(1)}%` : '');
-        } catch {
-            // Silently fail — non-critical secondary fetch
+        } catch (error) {
+            const message = _caughtFailure('Sync activity', error);
+            if (message) this._showInlineErrorState('sync-error', 'sync-error-msg', message);
         }
     }
 
@@ -1692,8 +1760,9 @@ class AdminServices extends AdminQueues {
             this._renderNeo4j(data.neo4j || {});
             this._renderPostgres(data.postgresql || {});
             this._renderValkey(data.valkey || {});
-        } catch {
-            this._failLoad(STORAGE_TABLES, errorEl, errorMsgEl, 'Storage utilization', LOAD_UNREACHABLE);
+        } catch (error) {
+            const cause = _caughtCause(error);
+            if (cause) this._failLoad(STORAGE_TABLES, errorEl, errorMsgEl, 'Storage utilization', cause);
         } finally {
             if (loadingEl) loadingEl.style.display = 'none';
         }
@@ -1904,9 +1973,9 @@ class AdminFeedback extends AdminServices {
         if (/timed out|timeout|no answer within/.test(text) || status === 504 || status === 408) {
             return { cause: 'timed out', raw };
         }
-        if (status === 404 && (!raw || text === 'not found')) return { cause: 'not found', raw };
+        if (status === 404 && (!raw || text === 'not found')) return { cause: 'catalog-api answered 404', raw };
         if (raw) return { cause: raw, raw };
-        return { cause: status ? `server answered ${status}` : '', raw };
+        return { cause: status ? `catalog-api answered ${status}` : '', raw };
     }
 
     // "<what> failed" first, then the plain cause in smaller text; the raw upstream text is the tooltip.
@@ -2001,12 +2070,11 @@ class AdminQueueHistory extends AdminFeedback {
         try {
             const response = await this.authFetch(`/api/history/queues?range=${encodeURIComponent(range)}`);
             if (!response.ok) {
-                const err = await response.json().catch(() => ({}));
                 if (response.status === 503) {
                     this._showHistoryUnavailable('queue', errorEl, errorMsgEl);
                     return;
                 }
-                this._showInlineError(errorEl, errorMsgEl, err.detail || `Error ${response.status}`);
+                this._showInlineError(errorEl, errorMsgEl, _loadFailure('Queue history', response.status, 'the console'));
                 return;
             }
 
@@ -2014,8 +2082,9 @@ class AdminQueueHistory extends AdminFeedback {
             this.renderQueueSummaryTiles(normalized);
             this.renderQueueDepthChart(normalized);
             this.renderDlqGrid(normalized);
-        } catch (err) {
-            this._showInlineError(errorEl, errorMsgEl, `Failed to load queue history: ${err.message || err}`);
+        } catch (error) {
+            const message = _caughtFailure('Queue history', error);
+            if (message) this._showInlineError(errorEl, errorMsgEl, message);
         } finally {
             if (loadingEl) loadingEl.style.display = 'none';
         }
@@ -2208,12 +2277,11 @@ class AdminServiceHealth extends AdminQueueHistory {
         try {
             const response = await this.authFetch(`/api/history/health?range=${encodeURIComponent(range)}`);
             if (!response.ok) {
-                const err = await response.json().catch(() => ({}));
                 if (response.status === 503) {
                     this._showHistoryUnavailable('health', errorEl, errorMsgEl);
                     return;
                 }
-                this._showInlineError(errorEl, errorMsgEl, err.detail || `Error ${response.status}`);
+                this._showInlineError(errorEl, errorMsgEl, _loadFailure('Health history', response.status, 'the console'));
                 return;
             }
 
@@ -2221,8 +2289,9 @@ class AdminServiceHealth extends AdminQueueHistory {
             this.renderServiceCards(normalized);
             this.renderResponseTimeChart(normalized);
             this.renderEndpointsTable(normalized);
-        } catch (err) {
-            this._showInlineError(errorEl, errorMsgEl, `Failed to load health history: ${err.message || err}`);
+        } catch (error) {
+            const message = _caughtFailure('Health history', error);
+            if (message) this._showInlineError(errorEl, errorMsgEl, message);
         } finally {
             if (loadingEl) loadingEl.style.display = 'none';
         }
@@ -2577,15 +2646,29 @@ class AdminContracts extends AdminServiceHealth {
 
         try {
             const resp = await this.authFetch(url);
-            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            if (!resp.ok) {
+                this._failAuditLog(_loadFailure('Audit log', resp.status), errorMsg, error);
+                return;
+            }
             const data = await resp.json();
             this.renderAuditLog(data);
-        } catch (err) {
-            if (errorMsg) errorMsg.textContent = err.message;
-            if (error) error.style.display = '';
+        } catch (caught) {
+            const message = _caughtFailure('Audit log', caught);
+            if (message) this._failAuditLog(message, errorMsg, error);
         } finally {
             if (loading) loading.style.display = 'none';
         }
+    }
+
+    // Entries already listed stay (the last reading); a table still on "Loading..." takes the message.
+    _failAuditLog(message, errorMsg, error) {
+        if (errorMsg) errorMsg.textContent = message;
+        if (error) error.style.display = '';
+        const tbody = document.getElementById('al-table-body');
+        if (!tbody) return;
+        if (tbody.textContent.trim() !== 'Loading...' && tbody.dataset.loadFailed !== '1') return;
+        tbody.replaceChildren(_emptyRow(5, message));
+        tbody.dataset.loadFailed = '1';
     }
 
     renderAuditLog(data) {
@@ -2593,6 +2676,7 @@ class AdminContracts extends AdminServiceHealth {
         if (!tbody) return;
 
         while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+        delete tbody.dataset.loadFailed;
 
         if (!data.entries || data.entries.length === 0) {
             const tr = document.createElement('tr');
@@ -2696,17 +2780,12 @@ class AdminContracts extends AdminServiceHealth {
         return this._eaLoadReport();
     }
 
-    async _eaFailureMessage(resp, fallback) {
-        const err = await resp.json().catch(() => ({}));
-        return err.detail || `${fallback} (error ${resp.status})`;
-    }
-
     async fetchExtractionAnalysisVersions() {
         this._eaClearError();
         try {
             const resp = await this.authFetch('/admin/api/extraction-analysis/versions');
             if (!resp.ok) {
-                this._eaShowError(await this._eaFailureMessage(resp, 'Failed to load versions'));
+                this._eaShowError(_loadFailure('Extraction versions', resp.status));
                 return;
             }
             const data = await resp.json();
@@ -2720,8 +2799,9 @@ class AdminContracts extends AdminServiceHealth {
                     this._eaLoadReport();
                 }
             }
-        } catch {
-            this._eaShowError('Failed to load versions');
+        } catch (error) {
+            const message = _caughtFailure('Extraction versions', error);
+            if (message) this._eaShowError(message);
         }
     }
 
@@ -2779,7 +2859,7 @@ class AdminContracts extends AdminServiceHealth {
             ]);
 
             if (!summaryResp.ok) {
-                this._eaShowError(await this._eaFailureMessage(summaryResp, 'Failed to load the report'));
+                this._eaShowError(_loadFailure('Extraction analysis report', summaryResp.status));
             } else {
                 const summary = await summaryResp.json();
                 // Update source badge
@@ -2796,6 +2876,9 @@ class AdminContracts extends AdminServiceHealth {
                 if (errorsResp.ok) {
                     const errData = await errorsResp.json();
                     this._eaParsingErrors = errData;
+                } else {
+                    // The rest of the report still draws; say the parse-error badges are missing.
+                    this._eaShowError(_loadFailure('Parsing errors', errorsResp.status));
                 }
                 this._eaRenderRuleBreakdown(summary.by_rule || []);
             }
@@ -2804,10 +2887,11 @@ class AdminContracts extends AdminServiceHealth {
                 const mapping = await mappingResp.json();
                 this._eaRenderMediaMappingCoverage(mapping);
             } else {
-                this._eaRenderMediaMappingCoverage(null);
+                this._eaRenderMediaMappingCoverage(null, _loadFailure('Media mapping coverage', mappingResp.status));
             }
-        } catch {
-            this._eaShowError('Failed to load the report');
+        } catch (error) {
+            const message = _caughtFailure('Extraction analysis report', error);
+            if (message) this._eaShowError(message);
         } finally {
             if (spinner) spinner.style.display = 'none';
         }
@@ -2880,7 +2964,7 @@ class AdminContracts extends AdminServiceHealth {
     // `{available: false, reason}` when the version's source names no readable provider.
     // Counts are release counts against every media-tagged release, not rule-violation
     // counts against one extraction version as in the earlier violations-based reading.
-    _eaRenderMediaMappingCoverage(data) {
+    _eaRenderMediaMappingCoverage(data, failure = '') {
         const unavailableEl = document.getElementById('ea-media-mapping-unavailable');
         const bodyEl = document.getElementById('ea-media-mapping-body');
         if (!unavailableEl || !bodyEl) return;
@@ -2888,7 +2972,7 @@ class AdminContracts extends AdminServiceHealth {
         if (!data || !data.available) {
             bodyEl.style.display = 'none';
             unavailableEl.style.display = '';
-            unavailableEl.textContent = (data && data.reason) || 'Media mapping coverage could not be loaded for this version.';
+            unavailableEl.textContent = (data && data.reason) || failure || 'Media mapping coverage could not be loaded for this version.';
             return;
         }
 
@@ -3008,7 +3092,10 @@ class AdminContracts extends AdminServiceHealth {
             const resp = await this.authFetch(
                 `/admin/api/extraction-analysis/${encodeURIComponent(version)}/skipped?entity_type=${encodeURIComponent(entityType)}`
             );
-            if (!resp.ok) return;
+            if (!resp.ok) {
+                this.showToast(_loadFailure(`Skipped ${entityType} records`, resp.status), 'error');
+                return;
+            }
             const data = await resp.json();
             const items = data.skipped || [];
 
@@ -3035,8 +3122,9 @@ class AdminContracts extends AdminServiceHealth {
 
             detail.replaceChildren(heading, list);
             detail.style.display = '';
-        } catch {
-            // Silently fail
+        } catch (error) {
+            const message = _caughtFailure(`Skipped ${entityType} records`, error);
+            if (message) this.showToast(message, 'error');
         }
     }
 
@@ -3173,7 +3261,7 @@ class AdminContracts extends AdminServiceHealth {
                 `/admin/api/extraction-analysis/${encodeURIComponent(version)}/violations?${params}`,
             );
             if (!resp.ok) {
-                if (tbody) tbody.replaceChildren(_emptyRow(6, 'Failed to load violations.'));
+                if (tbody) tbody.replaceChildren(_emptyRow(6, _loadFailure('Violations', resp.status)));
                 return;
             }
             const data = await resp.json();
@@ -3240,8 +3328,9 @@ class AdminContracts extends AdminServiceHealth {
             const nextBtn = document.getElementById('ea-vd-next');
             if (prevBtn) prevBtn.disabled = (pagination.page || 1) <= 1;
             if (nextBtn) nextBtn.disabled = (pagination.page || 1) >= (pagination.total_pages || 1);
-        } catch {
-            if (tbody) tbody.replaceChildren(_emptyRow(6, 'Error loading violations.'));
+        } catch (error) {
+            const message = _caughtFailure('Violations', error);
+            if (tbody) tbody.replaceChildren(_emptyRow(6, message || ''));
         }
     }
 
@@ -3253,7 +3342,10 @@ class AdminContracts extends AdminServiceHealth {
             const resp = await this.authFetch(
                 `/admin/api/extraction-analysis/${encodeURIComponent(version)}/violations/${encodeURIComponent(recordId)}${params}`,
             );
-            if (!resp.ok) return;
+            if (!resp.ok) {
+                this.showToast(_loadFailure(`Record ${recordId}`, resp.status), 'error');
+                return;
+            }
             const data = await resp.json();
 
             const recordIdEl = document.getElementById('ea-modal-record-id');
@@ -3296,8 +3388,9 @@ class AdminContracts extends AdminServiceHealth {
             }
 
             modal.style.display = 'flex';
-        } catch {
-            // Silently fail
+        } catch (error) {
+            const message = _caughtFailure(`Record ${recordId}`, error);
+            if (message) this.showToast(message, 'error');
         }
     }
 
@@ -3535,17 +3628,21 @@ class AdminContracts extends AdminServiceHealth {
             );
             if (!resp.ok) {
                 const err = await resp.json().catch(() => ({}));
-                const detail = err.detail || 'AI prompt generation failed';
-                if (textarea) textarea.value = `Error: ${detail}`;
-                this.showToast(detail, 'error');
+                if (textarea) textarea.value = `AI prompt generation failed: catalog-api answered ${resp.status}`;
+                this.showFailureToast('AI prompt generation', err.detail, resp.status);
                 return;
             }
             const data = await resp.json();
             if (textarea) textarea.value = data.prompt || 'No prompt generated.';
             this.showToast('AI analysis complete', 'success');
-        } catch {
-            if (textarea) textarea.value = 'Error: connection failed.';
-            this.showToast('Connection error', 'error');
+        } catch (error) {
+            const cause = _caughtCause(error);
+            if (cause) {
+                if (textarea) textarea.value = `AI prompt generation failed: ${cause}`;
+                this.showFailureToast('AI prompt generation', cause);
+            } else if (textarea) {
+                textarea.value = '';
+            }
         } finally {
             if (aiBtn) {
                 delete aiBtn.dataset.busy;
@@ -3607,21 +3704,39 @@ class AdminLedger extends AdminContracts {
                     if (this.state[`${name}Generation`] === generation) this._ledgerBuilding(name, resp.headers?.get('Retry-After'));
                     return;
                 }
-                throw new Error(typeof body.detail === 'string' ? body.detail : `HTTP ${resp.status}`);
+                this._ledgerFail(name, resp.status);
+                return;
             }
             const data = await resp.json();
             if (this.state[`${name}Generation`] === generation) {
                 this._ledgerSetBuilding(name, false);
                 render(data);
             }
-        } catch (err) {
+        } catch (error) {
             if (this.state[`${name}Generation`] !== generation) return;
             this._ledgerSetBuilding(name, false);
-            if (errorMsg) errorMsg.textContent = err.message;
-            if (error) error.style.display = '';
+            this._ledgerFail(name, null, error);
         } finally {
             if (loading && this.state[`${name}Generation`] === generation) loading.style.display = 'none';
         }
+    }
+
+    // A failed ledger read names what failed and the service's status, never the upstream body; the
+    // works table takes the message in place of "Loading..." (rows already listed stay).
+    _ledgerFail(name, status, caught = null) {
+        const what = { density: 'Ledger activity', works: 'Ledger works', work: 'Ledger work' }[name] || 'Ledger';
+        const message = caught ? _caughtFailure(what, caught) : _loadFailure(what, status);
+        if (!message) return;
+        const errorMsg = document.getElementById(`ledger-${name}-error-msg`);
+        const error = document.getElementById(`ledger-${name}-error`);
+        if (errorMsg) errorMsg.textContent = message;
+        if (error) error.style.display = '';
+        if (name !== 'works') return;
+        const tbody = document.getElementById('ledger-works-body');
+        if (!tbody) return;
+        if (tbody.textContent.trim() !== 'Loading...' && tbody.dataset.loadFailed !== '1') return;
+        tbody.replaceChildren(_emptyRow(8, message));
+        tbody.dataset.loadFailed = '1';
     }
 
     // The ledger has no views to read yet: say so in place of the strip and the list, and read
@@ -3796,6 +3911,7 @@ class AdminLedger extends AdminContracts {
         const tbody = document.getElementById('ledger-works-body');
         if (!tbody) return;
         const works = data.works || [];
+        delete tbody.dataset.loadFailed;
         if (building) {
             tbody.replaceChildren(_emptyRow(8, 'No works to list until the ledger is built'));
         } else if (works.length === 0) {

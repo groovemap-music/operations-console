@@ -122,7 +122,7 @@ describe('AdminDashboard failure toasts', () => {
     it('leads with what failed and not just the upstream "Not Found" on a 404', () => {
         app.showFailureToast('Purge of q.dlq', 'Not Found', 404);
         expect(toast().firstChild.textContent).toBe('Purge of q.dlq failed');
-        expect(toast().querySelector('.toast-detail').textContent).toBe('not found');
+        expect(toast().querySelector('.toast-detail').textContent).toBe('catalog-api answered 404');
         expect(toast().title).toBe('Not Found');
     });
 
@@ -142,7 +142,7 @@ describe('AdminDashboard failure toasts', () => {
 
     it('names a timeout in plain words, and a missing body by its status', () => {
         expect(app.explainFailure('upstream timed out', 504).cause).toBe('timed out');
-        expect(app.explainFailure(undefined, 500)).toEqual({ cause: 'server answered 500', raw: '' });
+        expect(app.explainFailure(undefined, 500)).toEqual({ cause: 'catalog-api answered 500', raw: '' });
     });
 
     it('a plain toast has no detail line or tooltip', () => {

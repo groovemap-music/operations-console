@@ -336,7 +336,7 @@ describe('the Ledger tab', () => {
             globalThis.fetch = vi.fn(async () => jsonResponse(503, { detail: 'Service not ready' }));
             await app.fetchLedgerDensity();
             expect(document.getElementById('ledger-density-error').style.display).toBe('');
-            expect(text('ledger-density-error-msg')).toBe('Service not ready');
+            expect(text('ledger-density-error-msg')).toBe('Ledger activity could not be loaded: catalog-api answered 503');
             expect(document.getElementById('ledger-density-loading').style.display).toBe('none');
         });
     });
@@ -595,7 +595,7 @@ describe('the Ledger tab', () => {
         it('shows a missing work and closes', async () => {
             installFetch({ work: () => jsonResponse(404, { detail: 'Work not found' }) });
             await app.openLedgerWork(WORK);
-            expect(text('ledger-work-error-msg')).toBe('Work not found');
+            expect(text('ledger-work-error-msg')).toBe('Ledger work could not be loaded: catalog-api answered 404');
             expect(document.getElementById('ledger-work-error').style.display).toBe('');
 
             document.getElementById('ledger-work-close').click();
@@ -793,7 +793,7 @@ describe('the Ledger tab', () => {
             await vi.advanceTimersByTimeAsync(0);
             await vi.advanceTimersByTimeAsync(60 * SEC);
 
-            expect(text('ledger-density-error-msg')).toBe('Service not ready');
+            expect(text('ledger-density-error-msg')).toBe('Ledger activity could not be loaded: catalog-api answered 503');
             expect(document.getElementById('ledger-density-error').style.display).toBe('');
             expect(document.getElementById('ledger-building').style.display).toBe('none');
             expect(countOf(fetchMock, 'density')).toBe(1);
@@ -804,7 +804,7 @@ describe('the Ledger tab', () => {
             await app.openLedgerWork(WORK);
             await vi.advanceTimersByTimeAsync(60 * SEC);
 
-            expect(text('ledger-work-error-msg')).toBe(NOT_REFRESHED.detail);
+            expect(text('ledger-work-error-msg')).toBe('Ledger work could not be loaded: catalog-api answered 503');
             expect(document.getElementById('ledger-building').style.display).toBe('none');
         });
     });
