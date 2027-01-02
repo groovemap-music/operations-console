@@ -165,7 +165,7 @@ describe('System Event Log', () => {
     it('says the log is empty rather than collapsing to nothing', () => {
         dashboard.applyEventBacklog([]);
         expect(rows()).toEqual([]);
-        expect(document.querySelector('#activityLog .log-empty').textContent).toBe('No events yet');
+        expect(document.querySelector('#activityLog .log-empty').textContent).toBe('No changes since this page opened.');
         dashboard.applyEventBacklog([event(1, 'one')]);
         expect(document.querySelector('#activityLog .log-empty')).toBeNull();
     });
