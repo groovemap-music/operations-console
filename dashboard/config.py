@@ -7,9 +7,28 @@ from typing import cast
 from common.config import (
     _build_neo4j_uri,
     _build_postgres_connstr,
-    _is_truthy,
     get_secret,
 )
+
+
+_TRUE_VALUES = frozenset({"true", "1", "yes", "on"})
+_FALSE_VALUES = frozenset({"false", "0", "no", "off"})
+
+
+def parse_bool_env(name: str, raw: str | None, *, default: bool) -> bool:
+    """Read a boolean setting strictly: an unset or blank value is ``default``, anything unknown is an error.
+
+    ``true``/``1``/``yes``/``on`` and ``false``/``0``/``no``/``off`` are accepted in any case. A typo
+    stops start-up and names the variable instead of silently reading as false.
+    """
+    value = (raw or "").strip().lower()
+    if not value:
+        return default
+    if value in _TRUE_VALUES:
+        return True
+    if value in _FALSE_VALUES:
+        return False
+    raise ValueError(f"{name} must be one of true, 1, yes, on, false, 0, no or off, got {raw!r}")
 
 
 @dataclass(frozen=True)
@@ -64,7 +83,7 @@ class DashboardConfig:
             postgres_database=cast("str", postgres_database),
             rabbitmq_prometheus_url=getenv("RABBITMQ_PROMETHEUS_URL", "http://rabbitmq:15692").rstrip("/"),
             cors_origins=cors_origins,
-            cache_warming_enabled=_is_truthy(getenv("CACHE_WARMING_ENABLED", "true")),
+            cache_warming_enabled=parse_bool_env("CACHE_WARMING_ENABLED", getenv("CACHE_WARMING_ENABLED"), default=True),
             cache_webhook_secret=get_secret("CACHE_WEBHOOK_SECRET"),
         )
 
