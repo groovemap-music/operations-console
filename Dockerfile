@@ -53,7 +53,7 @@ ENV HOME=/home/groovemap \
 
 EXPOSE 8003
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
-    CMD ["/app/.venv/bin/python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8003/health', timeout=5).read()"]
+    CMD ["/app/.venv/bin/python", "-c", "import os; from urllib.request import urlopen; urlopen('http://127.0.0.1:%s/health' % (os.environ.get('PORT') or '8003').strip(), timeout=5).read()"]
 
 USER 1000:1000
 ENTRYPOINT ["/app/.venv/bin/operations-console"]

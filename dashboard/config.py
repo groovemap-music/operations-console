@@ -1,8 +1,10 @@
 """Operations console configuration owned by the dashboard service."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from os import getenv
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from common.config import (
     _build_neo4j_uri,
@@ -10,6 +12,9 @@ from common.config import (
     get_secret,
 )
 
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 _TRUE_VALUES = frozenset({"true", "1", "yes", "on"})
 _FALSE_VALUES = frozenset({"false", "0", "no", "off"})
@@ -91,3 +96,23 @@ class DashboardConfig:
 def get_config() -> DashboardConfig:
     """Load operations-console configuration."""
     return DashboardConfig.from_env()
+
+
+DEFAULT_HOST = "0.0.0.0"  # noqa: S104  # nosec B104
+DEFAULT_PORT = 8003
+
+
+def listen_address(env: Mapping[str, str]) -> tuple[str, int]:
+    """Where the console listens: ``HOST`` and ``PORT``, defaulting to every interface on 8003.
+
+    A value that cannot be used stops startup with one plain line, not a traceback.
+    """
+    host = (env.get("HOST") or "").strip() or DEFAULT_HOST
+    if any(ch.isspace() for ch in host):
+        raise SystemExit(f"HOST must be an address or hostname without spaces, got {host!r}")
+    raw = (env.get("PORT") or "").strip()
+    if not raw:
+        return host, DEFAULT_PORT
+    if not (raw.isascii() and raw.isdigit() and 1 <= int(raw) <= 65535):
+        raise SystemExit(f"PORT must be a whole number from 1 to 65535, got {raw!r}")
+    return host, int(raw)

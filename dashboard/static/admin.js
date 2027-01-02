@@ -3406,7 +3406,8 @@ class AdminContracts extends AdminServiceHealth {
                 `/admin/api/extraction-analysis/${encodeURIComponent(vA)}/compare/${encodeURIComponent(vB)}`,
             );
             if (!resp.ok) {
-                this.showToast('Comparison failed', 'error');
+                const err = await resp.json().catch(() => ({}));
+                this.showFailureToast('Comparison', err.detail, resp.status);
                 return;
             }
             const data = await resp.json();
@@ -3486,8 +3487,9 @@ class AdminContracts extends AdminServiceHealth {
             }
 
             tableWrap.style.display = '';
-        } catch {
-            this.showToast('Comparison error', 'error');
+        } catch (error) {
+            const cause = _caughtCause(error);
+            if (cause) this.showFailureToast('Comparison', cause);
         }
     }
 
@@ -3530,7 +3532,10 @@ class AdminContracts extends AdminServiceHealth {
                 },
             );
             if (!resp.ok) {
-                if (textarea) textarea.value = 'Error generating prompt.';
+                const err = await resp.json().catch(() => ({}));
+                const { cause } = this.explainFailure(err.detail, resp.status);
+                if (textarea) textarea.value = `Prompt generation failed: ${cause || `catalog-api answered ${resp.status}`}`;
+                this.showFailureToast('Prompt generation', err.detail, resp.status);
                 return;
             }
             const data = await resp.json();
@@ -3593,8 +3598,14 @@ class AdminContracts extends AdminServiceHealth {
                 lines.push('');
             });
             if (textarea) textarea.value = lines.join('\n');
-        } catch {
-            if (textarea) textarea.value = 'Error generating prompt.';
+        } catch (error) {
+            const cause = _caughtCause(error);
+            if (cause) {
+                if (textarea) textarea.value = `Prompt generation failed: ${cause}`;
+                this.showFailureToast('Prompt generation', cause);
+            } else if (textarea) {
+                textarea.value = '';
+            }
         }
     }
 
@@ -3940,25 +3951,29 @@ class AdminLedger extends AdminContracts {
         tr.dataset.work = work.gm_id;
 
         const tdWork = _el('td', 'py-2 px-3');
+        tdWork.dataset.label = 'Work';
         const link = _el('button', 'ledger-work-link ledger-id', work.gm_id);
         link.type = 'button';
         link.addEventListener('click', () => this.openLedgerWork(work.gm_id));
         tdWork.appendChild(link);
 
         const tdProviders = _el('td', 'py-2 px-3 t-muted');
+        tdProviders.dataset.label = 'Providers';
         const providers = work.providers || [];
         if (providers.length === 0) tdProviders.textContent = '—';
         providers.forEach(provider => tdProviders.appendChild(_el('div', 'whitespace-nowrap', `${provider.provider} ${provider.external_id}`)));
 
-        const counts = [work.editions, work.evented_editions, work.repaired_editions, work.work_disagreements]
-            .map(count => _el('td', 'py-2 px-3 text-right mono', count ?? 0));
+        // The labels are what a phone shows beside each figure once the row is a card (index.html).
+        const labelled = (label, cell) => { cell.dataset.label = label; return cell; };
+        const counts = [['Editions', work.editions], ['Evented', work.evented_editions], ['Repaired', work.repaired_editions], ['Disagreements', work.work_disagreements]]
+            .map(([label, count]) => labelled(label, _el('td', 'py-2 px-3 text-right mono', count ?? 0)));
 
         tr.append(
             tdWork,
             tdProviders,
             ...counts,
-            _el('td', 'py-2 px-3 t-muted whitespace-nowrap', _ledgerTime(work.first_event)),
-            _el('td', 'py-2 px-3 t-muted whitespace-nowrap', _ledgerTime(work.last_event)),
+            labelled('First event', _el('td', 'py-2 px-3 t-muted whitespace-nowrap', _ledgerTime(work.first_event))),
+            labelled('Last event', _el('td', 'py-2 px-3 t-muted whitespace-nowrap', _ledgerTime(work.last_event))),
         );
         return tr;
     }
