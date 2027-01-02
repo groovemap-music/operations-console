@@ -121,6 +121,9 @@ class JobStatus(BaseModel):
     detail: str
     last_run: datetime | None = None
     dump_id: str | None = None
+    # True when the job is monitored but its record could not be read right now (PostgreSQL not
+    # answering, or no grant): a different thing from a job this console does not monitor.
+    unreadable: bool = False
 
 
 @dataclass(frozen=True)
@@ -424,9 +427,22 @@ def embeddings_job(row: tuple[str, date, datetime] | None) -> JobStatus:
 
 def embeddings_silent(seconds: float) -> JobStatus:
     """The embeddings record has been asked for and PostgreSQL has not answered yet."""
-    return JobStatus(name=EMBEDDINGS_JOB, monitored=False, detail=f"no answer from PostgreSQL for {seconds:.0f} s")
+    return JobStatus(
+        name=EMBEDDINGS_JOB, monitored=True, unreadable=True, detail=f"record unreadable: PostgreSQL has not answered for {seconds:.0f} s"
+    )
 
 
-def embeddings_unreadable() -> JobStatus:
-    """The embeddings record could not be read with the console's connection (no table, no grant, no database)."""
-    return JobStatus(name=EMBEDDINGS_JOB, monitored=False, detail=NOT_MONITORED)
+def embeddings_unreadable(error: BaseException | None) -> JobStatus:
+    """The embeddings record could not be read with the console's connection.
+
+    The job is monitored, so this never says "not monitored here". A database error that carries an
+    SQLSTATE (no table, no grant) means PostgreSQL answered and refused the read; anything else means
+    it could not be reached.
+    """
+    if error is None:
+        detail = "record unreadable: the console has no PostgreSQL connection"
+    elif getattr(error, "sqlstate", None):
+        detail = "record unreadable: the console's database role cannot read the embeddings table"
+    else:
+        detail = "record unreadable: PostgreSQL is not answering"
+    return JobStatus(name=EMBEDDINGS_JOB, monitored=True, unreadable=True, detail=detail)

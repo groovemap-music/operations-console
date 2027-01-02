@@ -97,3 +97,39 @@ class TestDegradedFeedsUi:
         page.wait_for_timeout(13000)
         # One poll every ~9 s at most (5 s tick, 4 s timeout), never several open at once.
         assert len(opened) <= 2
+
+
+@pytest.mark.e2e
+class TestUnansweringDatastoresUi:
+    def test_old_figures_are_dated_a_refusal_is_plain_and_the_embeddings_record_is_unreadable(self, page: Page, test_server: None) -> None:
+        page.add_init_script(BLOCK_WEBSOCKET)
+
+        def degrade(route: Route) -> None:
+            body = route.fetch().json()
+            body["databases"] = [
+                {
+                    "name": "PostgreSQL",
+                    "status": "unhealthy",
+                    "connection_count": 1,
+                    "size": "8.00 MB",
+                    "error": "did not answer",
+                    "answered_at": "2026-12-25T22:18:52+00:00",
+                    "no_answer_seconds": 58.0,
+                },
+                {"name": "Neo4j", "status": "unhealthy", "connection_count": None, "size": None, "error": "refused the connection"},
+            ]
+            body["jobs"] = [
+                {"name": "schema-init", "monitored": False, "detail": "not monitored here"},
+                {"name": "embeddings", "monitored": True, "unreadable": True, "detail": "record unreadable: PostgreSQL is not answering"},
+            ]
+            route.fulfill(json=body)
+
+        page.route("**/api/metrics", degrade)
+        sign_in(page)
+        note = page.locator("#postgresql-figures-note")
+        expect(note).to_contain_text("Figures as of", timeout=20000)
+        expect(note).to_contain_text("the last time PostgreSQL answered")
+        expect(page.locator("#neo4j-figures-note")).to_have_text("Neo4j refused the connection.")
+        expect(page.locator("#job-embeddings .ph-badge")).to_have_text("Unreadable")
+        expect(page.locator("#job-embeddings .ph-detail")).to_have_text("record unreadable: PostgreSQL is not answering")
+        expect(page.locator("#job-schema-init .ph-badge")).to_have_text("Not monitored")

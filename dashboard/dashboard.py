@@ -42,10 +42,12 @@ from dashboard.admin_proxy import public_router as admin_public_router
 from dashboard.admin_proxy import router as admin_router
 from dashboard.catalog_contract import DISCOGS_EXCHANGE_PREFIX, MUSICBRAINZ_EXCHANGE_PREFIX
 from dashboard.config import get_config
+from dashboard.datastore_errors import NO_ANSWER, loggable_detail, plain_datastore_error
 from dashboard.deep_links import router as deep_links_router
 from dashboard.events import EventDetector
 from dashboard.grafana_alerts import router as grafana_alerts_router
 from dashboard.history import router as history_router
+from dashboard.outage_log import OutageLog, install_repeat_filter
 from dashboard.platform_health import (
     JOB_CACHE_SECONDS,
     LAST_EMBEDDINGS_LOAD_SQL,
@@ -403,6 +405,9 @@ class DashboardApp:
         self.postgres_conn: AsyncResilientPostgreSQL | None = None
         # Datastores whose last read succeeded: "connected" is logged on the transition, not per poll.
         self._connected: set[str] = set()
+        # A failing dependency is logged when it starts, changes cause, recovers, and as a counted reminder.
+        self._outages = OutageLog(logger)
+        install_repeat_filter("common.postgres_resilient", "common.neo4j_resilient")
         self.update_task: asyncio.Task | None = None
         # One PostgreSQL connection serves both the datastore reading and the embeddings record.
         self._postgres_lock: asyncio.Lock | None = None
@@ -483,6 +488,7 @@ class DashboardApp:
         if not reachable:
             self._connected.discard(datastore)
         elif datastore not in self._connected:
+            self._outages.recovered(datastore)
             self._connected.add(datastore)
             logger.info("Connected to %s", datastore)
 
@@ -650,7 +656,7 @@ class DashboardApp:
             status="unhealthy",
             connection_count=last.connection_count if last is not None and healthy else None,
             size=last.size if last is not None and healthy else None,
-            error=f"no answer for {silent:.0f} s",
+            error=NO_ANSWER,  # steady: the seconds are in no_answer_seconds, so the message does not change every tick
             answered_at=last.answered_at if last is not None else None,
             no_answer_seconds=round(silent, 1),
         )
@@ -723,17 +729,20 @@ class DashboardApp:
     async def _embeddings_job(self) -> JobStatus:
         try:
             if self.postgres_conn is None:
-                return embeddings_unreadable()
+                return embeddings_unreadable(None)
             async with self._postgres():
                 conn = await self.postgres_conn.get_connection()
                 async with conn.cursor() as cur:
                     await cur.execute(LAST_EMBEDDINGS_LOAD_SQL)
                     row = await cur.fetchone()
+            self._outages.recovered("Embeddings load record")
             return embeddings_job(tuple(row) if row else None)
         except Exception as error:
-            # No table, no grant for the console's role, or no database: there is no record to read.
-            logger.info("Embeddings load record not readable: %s", error)
-            return embeddings_unreadable()
+            # The job is monitored; its record cannot be read right now: PostgreSQL did not answer, or
+            # the console's role has no table or grant. The log keeps the driver's text, once per cause.
+            reason = embeddings_unreadable(error)
+            self._outages.failed("Embeddings load record", reason.detail, loggable_detail(error))
+            return reason
 
     @staticmethod
     async def _poll_service(client: httpx.AsyncClient, name: str, url: str) -> ServiceStatus:
@@ -792,20 +801,21 @@ class DashboardApp:
                 )
                 if response.status_code != 200:
                     poll.failed()
-                    logger.warning(f"⚠️ RabbitMQ Prometheus endpoint returned status {response.status_code}. Queue metrics unavailable.")
+                    self._outages.failed("RabbitMQ queue metrics", f"the endpoint returned status {response.status_code}")
                     return None
                 samples = parse_queue_samples(response.text)
+                self._outages.recovered("RabbitMQ queue metrics")
             except httpx.ConnectError as e:
                 poll.failed(e)
-                logger.warning("⚠️ RabbitMQ Prometheus endpoint unreachable. Queue metrics unavailable.")
+                self._outages.failed("RabbitMQ queue metrics", "the endpoint is unreachable")
                 return None
             except TimeoutError as e:
                 poll.failed(e)
-                logger.warning(f"⚠️ RabbitMQ Prometheus endpoint gave no answer within {COLLECTOR_TIMEOUT_SECONDS:g}s. Queue metrics unavailable.")
+                self._outages.failed("RabbitMQ queue metrics", f"the endpoint gave no answer within {COLLECTOR_TIMEOUT_SECONDS:g}s")
                 return None
             except Exception as e:
                 poll.failed(e)
-                logger.warning(f"⚠️ Error reading RabbitMQ queue metrics: {e}. Queue metrics unavailable.")
+                self._outages.failed("RabbitMQ queue metrics", "the read failed", loggable_detail(e))
                 return None
 
         rates = self._rate_trackers.setdefault(prefix, RateTracker()).update(samples, _sample_time())
@@ -866,8 +876,10 @@ class DashboardApp:
             except Exception as e:
                 poll.failed(e)
                 self._note_reachable("PostgreSQL", False)
+                cause = plain_datastore_error(e)
+                self._outages.failed("PostgreSQL", cause, loggable_detail(e))
                 return DatabaseInfo(
-                    name="PostgreSQL", status="unhealthy", connection_count=None, size=None, error=str(e), answered_at=datetime.now(UTC)
+                    name="PostgreSQL", status="unhealthy", connection_count=None, size=None, error=cause, answered_at=datetime.now(UTC)
                 )
 
     async def read_neo4j(self) -> DatabaseInfo | None:
@@ -922,7 +934,9 @@ class DashboardApp:
             except Exception as e:
                 poll.failed(e)
                 self._note_reachable("Neo4j", False)
-                return DatabaseInfo(name="Neo4j", status="unhealthy", connection_count=None, size=None, error=str(e), answered_at=datetime.now(UTC))
+                cause = plain_datastore_error(e)
+                self._outages.failed("Neo4j", cause, loggable_detail(e))
+                return DatabaseInfo(name="Neo4j", status="unhealthy", connection_count=None, size=None, error=cause, answered_at=datetime.now(UTC))
 
     async def broadcast_metrics(self, metrics: SystemMetrics) -> None:
         """Broadcast metrics to all connected websockets."""
