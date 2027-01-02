@@ -25,7 +25,9 @@ ARTISTS_DLQ = "groovemap-discogs-graphinator-artists.dlq"
 RELEASES_DLQ = "groovemap-musicbrainz-brainzgraphinator-releases.dlq"
 
 
-@pytest.fixture(scope="module")
+# One demo per test: the purge, replay and trigger tests change the fake's queues and runs, so a shared
+# demo made the result depend on the order the tests ran in.
+@pytest.fixture
 def demo() -> Iterator[DevServers]:
     with serve(port=free_port(), catalog_port=free_port()) as servers:
         yield servers
