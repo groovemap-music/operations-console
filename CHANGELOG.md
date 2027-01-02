@@ -3,6 +3,52 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.8.0 (2027-01-02)
+
+### Release notes
+
+#### Before you upgrade
+
+- **`CACHE_WARMING_ENABLED` is read strictly.** `true`, `1`, `yes`, `on`, `false`, `0`, `no` and `off` are accepted in any case, and unset or blank keeps the default (true). Any other value now stops start-up with an error naming the variable. Before, an unknown value such as a typo read as false without a word, and so did `on`. Check the value your deployment sets.
+- The catalog-api version the console needs is unchanged: v0.19.0 or later for admins with two-factor login (see v0.7.0). Nothing else here raises it.
+- **`CACHE_WARMING_ENABLED=on` now switches warming on.** It used to read as false, so a deployment that set `on` had warming off. If you set `on` and relied on warming being off, set `off` (or `false`) before you upgrade.
+- `HOST` and `PORT` are new and optional; without them the console listens on `0.0.0.0:8003` as before. If you change `PORT`, publish the new port as well: `EXPOSE 8003` in the image is documentation only and does not publish anything. The container healthcheck follows `PORT` but always asks `127.0.0.1`, so a `HOST` set to one other address makes the container read unhealthy although it serves. Leave `HOST` unset (`0.0.0.0`) in a container, or replace the healthcheck.
+
+#### What changed
+
+- **Phones.** The console is readable and tappable on a phone: text is at least 12 px, touch targets are 44 px, the legend folds away, and the Ledger works stack as cards. The attention bar stays one line under its 44 px toggle, and Extraction Analysis card labels break inside a narrow card.
+- **A database outage reads steadily.** Datastore failures are classified by SQLSTATE and the known cause stays on screen while a retry is in flight, so the message no longer flickers. Old figures are dated or blanked, and the console says plainly when a datastore or the embeddings record cannot be read. The outage is logged once, with the recovery, and a frozen datastore is logged too.
+- **The board keeps polling when the live feed is blocked**, and says when the layout or live feed fails. A polled board ages honestly when the collector is frozen, hung or empty, rather than showing stale figures as current.
+- **The live feed recovers from a lost ticket.** A ticket request that nobody answers times out after 10 seconds and retries. A ticket answer without a ticket is retried, a sign-out during a pending ticket is re-asked, and sign-out aborts a pending request.
+- **`HOST` and `PORT` set the listen address** (defaults `0.0.0.0` and `8003`), and the container healthcheck follows `PORT`.
+- **Admin actions name the cause of a failure**, including the version comparison and the template prompt. A failed load shows an error with a Retry on every tab, the purge message shows the count catalog-api sends in `messages_purged` (it always said 0 before), and a session cookie dropped by the browser after a login over plain HTTP is named as such.
+- **Known limit:** when the layout request fails, the live feed is blocked and the collector is frozen all at once, the age shown on the board still restarts, so it can read fresher than the data is.
+- `SECURITY.md` documents private vulnerability reporting, and its supported line is now 0.8.x.
+- `urllib3` is updated to 2.8.1, which fixes four security problems in 2.8.0 (among them CVE-2026-141414). The expired picomatch audit exception is removed.
+
+### Feat
+
+- **config**: read HOST and PORT for the listen address, with the healthcheck following PORT
+
+### Fix
+
+- **dashboard**: let Extraction Analysis card labels break inside a narrow card
+- **dashboard**: time out a ticket request nobody answers, abort it on sign-out, and make the 4503 backoff test two jumps per close
+- **dashboard**: retry a ticket answer without a ticket, re-ask after a sign-out during a pending ticket, and stop leaked dashboards between tests
+- **dashboard**: keep the phone attention bar one line under a 44 px toggle
+- **dashboard**: make the console readable and tappable on a phone, and stack the Ledger works as cards
+- **admin**: say why the version comparison and the template prompt failed
+- **dashboard**: classify datastore failures by SQLSTATE, keep the known cause while a retry is in flight, and log a frozen datastore
+- **dashboard**: date or blank old datastore figures, say plainly when a datastore or the embeddings record cannot be read, and log an outage once
+- **dashboard**: keep a polled board honest when the collector is frozen, hung or empty
+- **dashboard**: say when the layout or live feed fails, and poll while the socket is blocked
+- **ci**: build the stylesheet before the browser recipes
+- **config**: read CACHE_WARMING_ENABLED strictly, without a private runtime import
+- **deps**: update urllib3 to 2.8.1
+- **console**: show a failed load as an error with a retry on every tab
+- **console**: report the purged count catalog-api sends in messages_purged
+- **console**: say the browser dropped the session cookie after a login over plain HTTP
+
 ## v0.7.0 (2026-12-26)
 
 ### Release notes

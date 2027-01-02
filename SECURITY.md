@@ -22,6 +22,6 @@ service's repository.
 
 ## Supported versions
 
-Security fixes go into the current release line (0.7.x) and the default branch. Earlier
+Security fixes go into the current release line (0.8.x) and the default branch. Earlier
 releases are not patched: upgrade to the latest release, and follow the
 [CHANGELOG](CHANGELOG.md) when you do.
