@@ -308,6 +308,10 @@ class TestPhoneReadability:
     def test_no_overview_text_is_smaller_than_12px(self, page: Page, viewport: dict[str, int]) -> None:
         """Status words, card labels and ages are read at arm's length: 12 px at the least."""
         show_items_over_data(page, viewport)
+        # The datastore cards' notes under their figures are hidden until a datastore is stale or unreadable.
+        page.evaluate(
+            "() => ['neo4j', 'postgresql'].forEach((db) => { const note = document.getElementById(`${db}-figures-note`); note.hidden = false; note.textContent = 'Figures from 10:30 AM, not live.'; })"
+        )
         assert page.evaluate(SMALL_TEXT, MIN_TEXT_PX) == []
 
     @pytest.mark.parametrize("viewport", READABLE_PHONES, ids=READABLE_IDS)
