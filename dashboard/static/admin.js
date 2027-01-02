@@ -3406,7 +3406,8 @@ class AdminContracts extends AdminServiceHealth {
                 `/admin/api/extraction-analysis/${encodeURIComponent(vA)}/compare/${encodeURIComponent(vB)}`,
             );
             if (!resp.ok) {
-                this.showToast('Comparison failed', 'error');
+                const err = await resp.json().catch(() => ({}));
+                this.showFailureToast('Comparison', err.detail, resp.status);
                 return;
             }
             const data = await resp.json();
@@ -3486,8 +3487,9 @@ class AdminContracts extends AdminServiceHealth {
             }
 
             tableWrap.style.display = '';
-        } catch {
-            this.showToast('Comparison error', 'error');
+        } catch (error) {
+            const cause = _caughtCause(error);
+            if (cause) this.showFailureToast('Comparison', cause);
         }
     }
 
@@ -3530,7 +3532,10 @@ class AdminContracts extends AdminServiceHealth {
                 },
             );
             if (!resp.ok) {
-                if (textarea) textarea.value = 'Error generating prompt.';
+                const err = await resp.json().catch(() => ({}));
+                const { cause } = this.explainFailure(err.detail, resp.status);
+                if (textarea) textarea.value = `Prompt generation failed: ${cause || `catalog-api answered ${resp.status}`}`;
+                this.showFailureToast('Prompt generation', err.detail, resp.status);
                 return;
             }
             const data = await resp.json();
@@ -3593,8 +3598,14 @@ class AdminContracts extends AdminServiceHealth {
                 lines.push('');
             });
             if (textarea) textarea.value = lines.join('\n');
-        } catch {
-            if (textarea) textarea.value = 'Error generating prompt.';
+        } catch (error) {
+            const cause = _caughtCause(error);
+            if (cause) {
+                if (textarea) textarea.value = `Prompt generation failed: ${cause}`;
+                this.showFailureToast('Prompt generation', cause);
+            } else if (textarea) {
+                textarea.value = '';
+            }
         }
     }
 
