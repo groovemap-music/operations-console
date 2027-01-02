@@ -33,14 +33,18 @@ FRAGMENT = {
 }
 
 
-def run_matrix(tmp_path: Path, project: str | None) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+def run_matrix(tmp_path: Path, project: str | None, stylesheet: str | None = "body{}") -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    static = tmp_path / "static"
+    static.mkdir(exist_ok=True)
+    if stylesheet is not None:
+        (static / "tailwind.css").write_text(stylesheet)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     uv = bin_dir / "uv"
     uv.write_text(FAKE_UV)
     uv.chmod(0o755)
     log = tmp_path / "projects.log"
-    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "PROJECT_LOG": str(log)}
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "PROJECT_LOG": str(log), "GROOVEMAP_E2E_STATIC_DIR": str(static)}
     env.pop("E2E_PROJECT", None)
     if project is not None:
         env["E2E_PROJECT"] = project
@@ -70,6 +74,33 @@ def test_matrix_rejects_an_unknown_project_without_running_anything(tmp_path: Pa
     assert result.returncode == 2
     assert "E2E_PROJECT must be one of" in result.stderr
     assert ran == []
+
+
+@pytest.mark.parametrize("stylesheet", [None, ""])
+def test_matrix_stops_before_any_browser_without_the_built_stylesheet(tmp_path: Path, stylesheet: str | None) -> None:
+    result, ran = run_matrix(tmp_path, "chromium", stylesheet)
+
+    assert result.returncode == 2
+    assert "just web-build" in result.stderr
+    assert ran == []
+
+
+@pytest.mark.parametrize("built", [False, True])
+def test_matrix_resolves_the_stylesheet_from_its_own_folder_not_the_working_directory(tmp_path: Path, built: bool) -> None:
+    site = tmp_path / "site"
+    (site / "scripts").mkdir(parents=True)
+    (site / "dashboard" / "static").mkdir(parents=True)
+    script = site / "scripts" / "run-e2e-matrix.sh"
+    shutil.copy(MATRIX_SCRIPT, script)
+    if built:
+        (site / "dashboard" / "static" / "tailwind.css").write_text("body{}")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    env = {**os.environ, "E2E_PROJECT": "opera"}  # an unknown project ends the run right after the guard passes
+    env.pop("GROOVEMAP_E2E_STATIC_DIR", None)
+    result = subprocess.run(["bash", str(script)], cwd=elsewhere, env=env, text=True, capture_output=True, check=False)  # noqa: S603, S607 - fixed test command
+
+    assert "just web-build" in result.stderr if not built else "E2E_PROJECT must be one of" in result.stderr
 
 
 def finalize(root: Path, project: str | None) -> subprocess.CompletedProcess[str]:
