@@ -319,8 +319,14 @@ class TestPhoneReadability:
         """Logout, theme, the attention toggle, every tab, the view switch and the footer link are whole 44 px targets."""
         show_items_over_data(page, viewport)
         targets = page.evaluate(PHONE_TARGETS)
-        assert {"theme", "logout", "attention-toggle", "view Matrix", "view Run progress", "source link", "tab overview", "tab ledger"} <= set(targets)
-        small = {name: (round(t["width"], 1), round(t["height"], 1)) for name, t in targets.items() if t["width"] < MIN_TARGET_PX - TOUCH_TARGET_ROUNDING or t["height"] < MIN_TARGET_PX - TOUCH_TARGET_ROUNDING}
+        assert {"theme", "logout", "attention-toggle", "view Matrix", "view Run progress", "source link", "tab overview", "tab ledger"} <= set(
+            targets
+        )
+        small = {
+            name: (round(t["width"], 1), round(t["height"], 1))
+            for name, t in targets.items()
+            if t["width"] < MIN_TARGET_PX - TOUCH_TARGET_ROUNDING or t["height"] < MIN_TARGET_PX - TOUCH_TARGET_ROUNDING
+        }
         assert small == {}
         names = list(targets)
         touching = [(a, b) for i, a in enumerate(names) for b in names[i + 1 :] if overlaps(targets[a], targets[b])]

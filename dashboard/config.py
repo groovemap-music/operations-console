@@ -1,9 +1,10 @@
 """Operations console configuration owned by the dashboard service."""
 
-from collections.abc import Mapping
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from os import getenv
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from common.config import (
     _build_neo4j_uri,
@@ -11,6 +12,9 @@ from common.config import (
     get_secret,
 )
 
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 _TRUE_VALUES = frozenset({"true", "1", "yes", "on"})
 _FALSE_VALUES = frozenset({"false", "0", "no", "off"})
