@@ -18,6 +18,19 @@ JavaScript vulnerability audits.
 
 `just e2e` instruments browser JavaScript with Istanbul, runs Chromium, Firefox, WebKit, iPhone 15, and iPad generation 11 projects, captures per-project raw coverage and LCOV, and always restores the original JavaScript. A restoration guard is active before the first source is changed, including when a later source is unavailable. Failed or crashed pages independently attempt coverage, screenshot, trace, and video finalization; one diagnostic failure cannot skip the remaining cleanup. The shared workflow retains both coverage and failure evidence even when validation fails.
 
+CI runs with `e2e-matrix: true`, so each browser project has its own "Browser E2E (<project>)" job instead of
+sharing one job's 45-minute limit with the other four. That job sets `E2E_PROJECT` to its project, runs
+`just setup`, `e2e-setup`, `e2e-instrument`, `e2e-run` and `e2e-post`, and both commands that matter honour it:
+
+- `scripts/run-e2e-matrix.sh` runs exactly that project, and exits with status 2 for any name that is not one
+  of the five. Unset or empty, it runs all five in turn, as `just e2e` does locally.
+- `scripts/finalize-e2e-coverage.mjs` reads only that project's fragments and writes only
+  `coverage/e2e/<project>/lcov.info`. It still fails when the project has no fragments. Unset, it requires all
+  five and also writes the merged `coverage/e2e/lcov.info`.
+
+The merged report is a local convenience only. No CI job holds every project's coverage, so `coverage-files`
+does not name it, and each project reaches Codecov through its own `e2e-<project>` flag.
+
 ## Automation
 
 The thin CI and release callers pin `groovemap-music/automation` to one release, written

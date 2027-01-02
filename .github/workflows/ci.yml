@@ -44,13 +44,13 @@ jobs:
       coverage-files: |
         coverage.xml
         coverage/javascript/lcov.info
-        coverage/e2e/lcov.info
       browser-coverage-mapping: >-
         [{"project":"chromium","lcov":"coverage/e2e/chromium/lcov.info","artifacts":["test-results/chromium","coverage/e2e/raw/chromium"]},
         {"project":"firefox","lcov":"coverage/e2e/firefox/lcov.info","artifacts":["test-results/firefox","coverage/e2e/raw/firefox"]},
         {"project":"webkit","lcov":"coverage/e2e/webkit/lcov.info","artifacts":["test-results/webkit","coverage/e2e/raw/webkit"]},
         {"project":"iphone","lcov":"coverage/e2e/iphone/lcov.info","artifacts":["test-results/iphone","coverage/e2e/raw/iphone"]},
         {"project":"ipad","lcov":"coverage/e2e/ipad/lcov.info","artifacts":["test-results/ipad","coverage/e2e/raw/ipad"]}]
+      e2e-matrix: true
       coverage-flags: python,javascript,e2e,operations
       upload-codecov: true
     secrets:

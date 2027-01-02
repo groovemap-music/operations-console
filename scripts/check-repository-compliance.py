@@ -16,7 +16,6 @@ E2E_PROJECTS = {"chromium", "firefox", "webkit", "iphone", "ipad"}
 COVERAGE_FILES = (
     "coverage.xml",
     "coverage/javascript/lcov.info",
-    "coverage/e2e/lcov.info",
 )
 BROWSER_COVERAGE_MAPPING = [
     {
@@ -77,6 +76,7 @@ for required_input in (
     "e2e-instrument-command: just e2e-instrument",
     "e2e-command: just e2e-run",
     "e2e-post-command: just e2e-post",
+    "e2e-matrix: true",
     "upload-codecov: true",
     "image-command: just image",
     "CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}",
