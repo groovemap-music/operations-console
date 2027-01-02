@@ -22,6 +22,8 @@ const RECONNECT_MAX_MS = 60000;
 // While the socket delivers nothing, the board reads /api/metrics itself this often.
 const METRICS_FALLBACK_MS = 5000;
 // Failed connections in a row after which the banner names the likely cause.
+// A poll that has not answered by then is dropped, so the next one can go.
+const METRICS_POLL_TIMEOUT_MS = 4000;
 const SOCKET_FAILURES_BEFORE_HINT = 2;
 const SOCKET_HINT = 'The live feed cannot connect; check that the proxy forwards /ws.';
 
@@ -738,6 +740,7 @@ class Dashboard {
         // Nothing of the signed-in view outlives the session; the next one fetches it afresh.
         this.topology = null;
         this.topologyFailed = false;
+        this.drawnTimestamp = null;
         this.socketFailures = 0;
         this.polling = false;
         this.stopMetricsFallback();
@@ -898,14 +901,20 @@ class Dashboard {
     stopMetricsFallback() {
         if (this.fallbackTimer) clearInterval(this.fallbackTimer);
         this.fallbackTimer = null;
+        this.pollAbort?.abort();
+        this.pollAbort = null;
     }
 
     async fetchMetricsFallback() {
         if (!this.active) return;
         if (this.lastMessageAt != null && Date.now() - this.lastMessageAt < METRICS_FALLBACK_MS) return;
+        if (this.pollAbort) return;  // One poll in flight: a hung one never piles up behind itself.
         const session = this.session;
+        const abort = new AbortController();
+        this.pollAbort = abort;
+        const timeout = setTimeout(() => abort.abort(), METRICS_POLL_TIMEOUT_MS);
         try {
-            const response = await fetch('/api/metrics', { headers: this._consoleHeaders(), cache: 'no-store' });
+            const response = await fetch('/api/metrics', { headers: this._consoleHeaders(), cache: 'no-store', signal: abort.signal });
             if (SESSION_REFUSALS.has(response.status)) {
                 this.requestSessionCheck();
                 return;
@@ -913,9 +922,12 @@ class Dashboard {
             if (!response.ok || !this.active || this.session !== session) return;
             if (this.lastMessageAt != null && Date.now() - this.lastMessageAt < METRICS_FALLBACK_MS) return;
             this.polling = true;
-            this.updateDashboard(await response.json());
+            this.updateDashboard(await response.json(), { polled: true });
         } catch {
-            // Offline: the board goes stale and says so.
+            // Offline or timed out: the board goes stale and says so.
+        } finally {
+            clearTimeout(timeout);
+            if (this.pollAbort === abort) this.pollAbort = null;
         }
     }
 
@@ -1354,7 +1366,21 @@ class Dashboard {
 
     // ─── Main update dispatcher ───────────────────────────────────────────────
 
-    updateDashboard(data) {
+    // A body with no timestamp and nothing in it ({} from a collector with no metrics) is no reading.
+    _isReading(data) {
+        if (!data || typeof data !== 'object') return false;
+        return Boolean(data.timestamp) || ['pipelines', 'databases', 'platform', 'jobs'].some(key => {
+            const value = data[key];
+            return Array.isArray(value) ? value.length > 0 : Boolean(value) && Object.keys(value).length > 0;
+        });
+    }
+
+    updateDashboard(data, { polled = false } = {}) {
+        if (!this._isReading(data)) return;
+        // The same snapshot polled again (a stalled collector, or a poll between two publishes) is not
+        // a new reading: it adds no sample and does not move the age, so the board goes stale.
+        // Server timestamps are compared with each other, never with the browser's clock.
+        if (polled && this.topology && data.timestamp && this.drawnTimestamp === data.timestamp) return;
         const pipelines = data.pipelines || {};
         if (!this.topology) {
             // The layout is not drawn yet: keep the latest reading and draw the pipelines once it
@@ -1376,6 +1402,7 @@ class Dashboard {
                 }
             }
 
+            this.drawnTimestamp = data.timestamp || null;
             // Update each pipeline's services and queues
             const at = this._sampleTime(data.timestamp);
             for (const [pipelineName, pipelineData] of Object.entries(pipelines)) {

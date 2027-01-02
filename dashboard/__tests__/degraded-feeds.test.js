@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { makeDashboard } from './overview-helpers.js';
+import { DATASTORES, discogs, makeDashboard } from './overview-helpers.js';
 
 /**
  * Re-judge F5, F7, F14 (gm-operations-console-gxwn): the bar never says "Nothing needs attention"
@@ -162,5 +162,84 @@ describe('F5/F7/F14 states the operator can read', () => {
         dashboard.attentionItems = [{}, {}];
         dashboard.renderActivityLog();
         expect(document.querySelector('.log-empty').textContent).toBe('No changes since this page opened. 2 items need attention: see the bar above.');
+    });
+});
+
+describe('polling never makes a frozen or empty source look live', () => {
+    let dashboard;
+    beforeEach(() => {
+        vi.useFakeTimers();
+        vi.setSystemTime(T0);
+        dashboard = makeDashboard();
+        document.body.insertAdjacentHTML('beforeend', AGE_MARKUP);
+        dashboard._consoleHeaders = () => ({});
+        dashboard.requestSessionCheck = vi.fn();
+        dashboard.renderTopology({ pipelines: [], datastores: [] });
+        dashboard.active = true;
+        dashboard.session = 's1';
+    });
+    afterEach(() => {
+        dashboard.stopMetricsFallback();
+        vi.useRealTimers();
+    });
+
+    it('counts a polled body as a new reading only when its timestamp differs', async () => {
+        globalThis.fetch = vi.fn(async () => ({ ok: true, status: 200, json: async () => reading() }));
+        dashboard.startAgeTicker();
+        await dashboard.fetchMetricsFallback();
+        const firstAt = dashboard.readingAt;
+        await vi.advanceTimersByTimeAsync(21000);
+        await dashboard.fetchMetricsFallback();
+        expect(dashboard.readingAt).toBe(firstAt);
+        expect(dashboard.stale).toBe(true);
+        expect(document.getElementById('reading-age').textContent).toMatch(/^no new reading for/);
+        dashboard.stopAgeTicker();
+    });
+
+    it('adds no history sample for a repeated snapshot', () => {
+        const snapshot = { ...reading(), pipelines: { discogs: { services: [], queues: [], queues_available: true } } };
+        dashboard.renderTopology({ pipelines: [], datastores: [] });
+        const spy = vi.spyOn(dashboard, 'updateQueues');
+        dashboard.updateDashboard(snapshot, { polled: true });
+        dashboard.updateDashboard({ ...snapshot }, { polled: true });
+        expect(spy).toHaveBeenCalledTimes(1);
+    });
+
+    it('draws a reading held while the layout loaded, even though its timestamp is already shown', async () => {
+        dashboard.topology = null;
+        globalThis.fetch = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ pipelines: [discogs()], datastores: DATASTORES }) }));
+        const spy = vi.spyOn(dashboard, 'updateServices');
+        const snapshot = { ...reading(), pipelines: { discogs: { services: [], queues: [], queues_available: true } } };
+        dashboard.updateDashboard(snapshot);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(dashboard.topology).not.toBeNull();
+        expect(spy).toHaveBeenCalledTimes(1);
+    });
+
+    it('allows one poll in flight, with a timeout, and aborts it on sign-out', async () => {
+        const signals = [];
+        globalThis.fetch = vi.fn((url, init) => {
+            signals.push(init.signal);
+            return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted'))));
+        });
+        dashboard.startMetricsFallback();
+        await vi.advanceTimersByTimeAsync(5100);
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(20000);
+        // The hung request times out, and only then is the next one sent.
+        expect(signals[0].aborted).toBe(true);
+        const open = signals.filter((s) => !s.aborted).length;
+        expect(open).toBeLessThanOrEqual(1);
+        dashboard.stop();
+        expect(signals.every((s) => s.aborted)).toBe(true);
+    });
+
+    it('does not take an empty body, from a poll or the first load, for a reading', async () => {
+        globalThis.fetch = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) }));
+        await dashboard.fetchMetricsFallback();
+        await dashboard.fetchInitialData();
+        expect(dashboard.lastReading).toBeNull();
+        dashboard.updateAttention();
+        expect(document.getElementById('attention-summary').textContent).toBe('No reading yet');
     });
 });

@@ -63,3 +63,37 @@ class TestDegradedFeedsUi:
     def test_empty_event_log_does_not_read_as_all_well_while_items_are_down(self, page: Page, test_server: None) -> None:
         sign_in(page)
         expect(page.locator("#activityLog .log-empty")).to_contain_text("No changes since this page opened", timeout=10000)
+
+    def test_frozen_collector_goes_stale_even_while_polling(self, page: Page, test_server: None) -> None:
+        """Every poll answers the same snapshot, so the board must age and say so, not read 'updated 1s ago'."""
+        page.add_init_script(BLOCK_WEBSOCKET)
+        frozen: dict[str, str] = {}
+
+        def serve_one_snapshot(route: Route) -> None:
+            if not frozen:
+                frozen["body"] = route.fetch().text()
+            route.fulfill(status=200, content_type="application/json", body=frozen["body"])
+
+        page.route("**/api/metrics", serve_one_snapshot)
+        sign_in(page)
+        expect(page.locator("#tab-overview")).to_have_attribute("data-stale", "true", timeout=30000)
+        expect(page.locator("#reading-age")).to_contain_text("no new reading")
+        expect(page.locator("#stale-banner")).to_be_visible()
+
+    def test_hung_polls_do_not_pile_up(self, page: Page, test_server: None) -> None:
+        page.add_init_script(BLOCK_WEBSOCKET)
+        opened: list[str] = []
+        calls = {"n": 0}
+
+        def hang_after_first(route: Route) -> None:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                route.continue_()
+                return
+            opened.append(route.request.url)  # Never answered.
+
+        page.route("**/api/metrics", hang_after_first)
+        sign_in(page)
+        page.wait_for_timeout(13000)
+        # One poll every ~9 s at most (5 s tick, 4 s timeout), never several open at once.
+        assert len(opened) <= 2
