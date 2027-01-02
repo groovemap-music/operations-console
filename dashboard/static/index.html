@@ -687,6 +687,56 @@
             .ledger-events li { grid-template-columns: minmax(0, 1fr) auto; }
             .ledger-events .ledger-detail { grid-column: 1 / -1; }
         }
+
+        /* ----- Phones (below md, 768 px): readable type, 44 px targets, and data on the first screen. ----- */
+        .ov-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .ov-legend-btn { display: none; font: inherit; font-size: 12px; font-weight: 600; color: var(--mx-text-mid); background: none; border: 1px solid var(--mx-border); border-radius: 8px; padding: 4px 12px; cursor: pointer; }
+        .ov-legend-btn[aria-expanded="true"] { color: var(--mx-text-high); box-shadow: inset 0 0 0 1px var(--mx-accent); }
+        .ov-legend-btn:focus-visible { outline: 2px solid var(--mx-accent); outline-offset: 2px; }
+        .ov-legend-btn[hidden] { display: none !important; }
+        /* A canvas keeps its 300 px default width until the chart sizes it, and a chart that never drew
+           (its read failed) never does: let it shrink with its card. */
+        .ledger-strip canvas { max-width: 100%; }
+        @media (max-width: 767px) {
+            /* Type: nothing below 12 px. Tailwind's arbitrary sizes and the custom small type both. */
+            [class*="text-[9px]"], [class*="text-[10px]"], [class*="text-[11px]"], [class*="text-[0.7rem]"] { font-size: 12px !important; }
+            .reading-age, .ph-badge, .mx-meta, .mx-dlq, .mx-extract, .mx-flag, .mx-unavailable-banner,
+            .ledger-badge, .ledger-backfill, .ledger-recorded, .ledger-legend, .ledger-controls label,
+            .ledger-evidence-table, .ledger-evidence-table th { font-size: 12px; }
+            /* Targets: 44 px, and kept apart. */
+            .theme-toggle { width: 44px; height: 44px; }
+            #logout-btn { min-height: 44px; min-width: 44px; padding: 0 8px; }
+            .attention-toggle, .ov-view-btn, .tab-btn, .ov-legend-btn { min-height: 44px; min-width: 44px; }
+            .attention-toggle { padding: 0 12px; }
+            .ov-view-btn { display: inline-flex; align-items: center; justify-content: center; }
+            .ov-legend-btn { display: inline-flex; align-items: center; justify-content: center; }
+            #source-legal-link { display: inline-flex; align-items: center; min-height: 44px; }
+            /* The matrix legend is behind its button until opened. */
+            #pipelines:not([data-legend-open]) [data-matrix-legend] { display: none; }
+            /* Less air between the header, the tabs and the first pipeline, so data starts on the first screen. */
+            #console-view > :not(:last-child) { margin-block: 0 12px !important; }
+            #console-view > header { gap: 8px; }
+            .brand-tagline { display: none; }
+            /* The account row (email, theme, logout) and the attention summary with its toggle stay one line each. */
+            #console-view > header > div:last-child { flex-wrap: nowrap; gap: 8px; width: 100%; }
+            #admin-email { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+            #logout-btn { flex-shrink: 0; }
+            .attention-head { flex-wrap: nowrap; }
+            .attention-head strong { flex: 1 1 0; min-width: 0; }
+            .attention-toggle { flex-shrink: 0; }
+            /* The Ledger's works: each work is a card with its fields beside their labels, not a clipped column. */
+            .ledger-table table, .ledger-table tbody { display: block; }
+            .ledger-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+            .ledger-table tr[data-work] {
+                display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; padding: 10px;
+                margin-bottom: 8px; border: 1px solid var(--border-color); border-radius: 8px;
+            }
+            .ledger-table tr:not([data-work]) { display: block; }
+            .ledger-table tr[data-work] td { display: block; min-width: 0; padding: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+            .ledger-table tr[data-work] td::before { content: attr(data-label); display: block; font-size: 12px; font-weight: 600; color: var(--text-muted-aa); }
+            .ledger-table tr[data-work] td[data-label="Work"], .ledger-table tr[data-work] td[data-label="Providers"] { grid-column: 1 / -1; }
+            .ledger-table .ledger-id, .ledger-table [data-label="Providers"] > div { white-space: normal; overflow-wrap: anywhere; }
+        }
     </style>
 </head>
 <body class="p-4 sm:p-8" style="background:var(--bg-void);">
@@ -879,9 +929,13 @@
 
             <!-- The matrix is the primary view; Run progress is the secondary one. -->
             <div class="space-y-3">
-                <div class="ov-views" role="group" aria-label="Overview view">
-                    <button type="button" class="ov-view-btn" data-overview-view="matrix" aria-pressed="true">Matrix</button>
-                    <button type="button" class="ov-view-btn" data-overview-view="progress" aria-pressed="false">Run progress</button>
+                <div class="ov-toolbar">
+                    <div class="ov-views" role="group" aria-label="Overview view">
+                        <button type="button" class="ov-view-btn" data-overview-view="matrix" aria-pressed="true">Matrix</button>
+                        <button type="button" class="ov-view-btn" data-overview-view="progress" aria-pressed="false">Run progress</button>
+                    </div>
+                    <!-- Phones only: the matrix legend is folded behind this button (dashboard.js toggleMatrixLegend). -->
+                    <button id="ov-legend-btn" type="button" class="ov-legend-btn" aria-controls="pipelines" aria-expanded="false">Legend</button>
                 </div>
 
                 <!-- Each pipeline is an entity x consumer matrix, drawn by dashboard.js from /api/topology

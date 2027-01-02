@@ -709,6 +709,17 @@ class Dashboard {
         document.querySelectorAll('[data-overview-view]').forEach(button => {
             button.addEventListener('click', () => this.showOverviewView(button.dataset.overviewView));
         });
+        document.getElementById('ov-legend-btn')?.addEventListener('click', () => this.toggleMatrixLegend());
+    }
+
+    // On a phone the matrix legend is folded behind the Legend button, so the first screen holds data.
+    // The state lives on #pipelines, which outlives the re-drawing of the matrix.
+    toggleMatrixLegend() {
+        const pipelines = document.getElementById('pipelines');
+        const button = document.getElementById('ov-legend-btn');
+        if (!pipelines || !button) return;
+        const open = pipelines.toggleAttribute('data-legend-open');
+        button.setAttribute('aria-expanded', String(open));
     }
 
     // ─── Session lifecycle ────────────────────────────────────────────────────
@@ -2405,6 +2416,8 @@ class Dashboard {
         document.querySelectorAll('[data-overview-view]').forEach(button => {
             button.setAttribute('aria-pressed', String(button.dataset.overviewView === this.overviewView));
         });
+        const legendButton = document.getElementById('ov-legend-btn');
+        if (legendButton) legendButton.hidden = this.overviewView !== 'matrix';
         if (this.overviewView === 'progress') this.renderRunProgress();
     }
 
