@@ -19,6 +19,11 @@ const RECONNECT_BASE_MS = 5000;
 const READING_STALE_SECONDS = 10;
 const READING_AGE_TICK_MS = 1000;
 const RECONNECT_MAX_MS = 60000;
+// While the socket delivers nothing, the board reads /api/metrics itself this often.
+const METRICS_FALLBACK_MS = 5000;
+// Failed connections in a row after which the banner names the likely cause.
+const SOCKET_FAILURES_BEFORE_HINT = 2;
+const SOCKET_HINT = 'The live feed cannot connect; check that the proxy forwards /ws.';
 
 // Operator actions shown in the System Event Log, read from the audit log every minute.
 const AUDIT_ACTIONS = ['extraction.trigger', 'dlq.purge', 'dlq.replay'];
@@ -720,6 +725,7 @@ class Dashboard {
         this.startAgeTicker();
         this.initialLoad = this.fetchInitialData();
         this.initializeWebSocket();
+        this.startMetricsFallback();
         this.startAlertPolling();
         this.startAuditPolling();
         this.startProgressPolling();
@@ -731,6 +737,10 @@ class Dashboard {
         this.session = null;
         // Nothing of the signed-in view outlives the session; the next one fetches it afresh.
         this.topology = null;
+        this.topologyFailed = false;
+        this.socketFailures = 0;
+        this.polling = false;
+        this.stopMetricsFallback();
         this.pendingData = null;
         this.closeQueueDrawer();
         this.closeTopology();
@@ -840,6 +850,8 @@ class Dashboard {
             // Only a socket that delivers data resets the backoff: a refused socket opens too,
             // and is closed straight after.
             this.reconnectDelay = RECONNECT_BASE_MS;
+            this.socketFailures = 0;
+            this.polling = false;
             this.lastMessageAt = Date.now();
             this.renderFeedStatus();
             try {
@@ -861,6 +873,7 @@ class Dashboard {
             this._resetHistory();
             if (!this.active) return;
             this.ws = null;
+            if (!this.lastMessageAt || this.lastMessageAt < this.feedConnectedAt) this.socketFailures = (this.socketFailures || 0) + 1;
             if (event.code === WS_CLOSE_UNAUTHENTICATED) {
                 this.requestSessionCheck();
                 return;
@@ -873,6 +886,37 @@ class Dashboard {
         if (message.type === 'metrics_update') this.updateDashboard(message.data);
         else if (message.type === 'event_backlog') this.applyEventBacklog(message.data);
         else if (message.type === 'event') this.applyServerEvent(message.data);
+    }
+
+    // A socket that is blocked (a proxy that does not forward upgrades) leaves the board with one
+    // reading. While no message has arrived for a poll interval, read /api/metrics over HTTP.
+    startMetricsFallback() {
+        this.stopMetricsFallback();
+        this.fallbackTimer = setInterval(() => this.fetchMetricsFallback(), METRICS_FALLBACK_MS);
+    }
+
+    stopMetricsFallback() {
+        if (this.fallbackTimer) clearInterval(this.fallbackTimer);
+        this.fallbackTimer = null;
+    }
+
+    async fetchMetricsFallback() {
+        if (!this.active) return;
+        if (this.lastMessageAt != null && Date.now() - this.lastMessageAt < METRICS_FALLBACK_MS) return;
+        const session = this.session;
+        try {
+            const response = await fetch('/api/metrics', { headers: this._consoleHeaders(), cache: 'no-store' });
+            if (SESSION_REFUSALS.has(response.status)) {
+                this.requestSessionCheck();
+                return;
+            }
+            if (!response.ok || !this.active || this.session !== session) return;
+            if (this.lastMessageAt != null && Date.now() - this.lastMessageAt < METRICS_FALLBACK_MS) return;
+            this.polling = true;
+            this.updateDashboard(await response.json());
+        } catch {
+            // Offline: the board goes stale and says so.
+        }
     }
 
     // Schedule one reconnect after the current backoff delay, then double the delay.
@@ -939,7 +983,9 @@ class Dashboard {
         }
         age.textContent = label;
         age.dataset.feed = health;
-        age.title = this.lastMessageAt == null ? 'No message has arrived on this connection'
+        age.title = this.polling && health !== 'fresh' ? `Polling /api/metrics every ${METRICS_FALLBACK_MS / 1000} s because the live feed cannot deliver. ${SOCKET_HINT}`
+            : this.socketFailures >= SOCKET_FAILURES_BEFORE_HINT && health !== 'fresh' ? SOCKET_HINT
+            : this.lastMessageAt == null ? 'No message has arrived on this connection'
             : `Last message at ${new Date(this.lastMessageAt).toLocaleString()}`;
     }
 
@@ -1009,6 +1055,7 @@ class Dashboard {
         this.attentionSeen = new Set(items.map(item => item.id));
         this.attentionItems = items;
         this._renderAttention(items);
+        if (this.activityLog?.length === 0) this.renderActivityLog();
         if (fresh.length) this._announceAttention(fresh, items);
     }
 
@@ -1055,7 +1102,11 @@ class Dashboard {
 
     // "17 items need attention · 3 critical" and " · 14 warning".
     _attentionSummaryParts(items) {
-        if (!items.length) return ['Nothing needs attention', ''];
+        if (!items.length) {
+            if (this.lastReading === null) return ['No reading yet', ''];
+            if (!this.topology) return ['The pipelines could not be read', ''];
+            return ['Nothing needs attention', ''];
+        }
         const crit = items.filter(item => item.severity === 'crit').length;
         return [`${items.length} ${items.length === 1 ? 'item needs' : 'items need'} attention · ${crit} critical`, ` · ${items.length - crit} warning`];
     }
@@ -1304,8 +1355,10 @@ class Dashboard {
     // ─── Main update dispatcher ───────────────────────────────────────────────
 
     updateDashboard(data) {
+        const pipelines = data.pipelines || {};
         if (!this.topology) {
-            // The layout is not drawn yet: keep the latest reading and apply it once it is.
+            // The layout is not drawn yet: keep the latest reading and draw the pipelines once it
+            // is. The platform and datastore cards need no layout, so they show the reading now.
             this.pendingData = data;
             this.ensureTopology().then(ready => {
                 if (ready && this.pendingData) {
@@ -1314,25 +1367,23 @@ class Dashboard {
                     this.updateDashboard(pending);
                 }
             });
-            return;
-        }
-        const pipelines = data.pipelines || {};
-
-        // Show/hide pipeline sections based on presence in data
-        for (const { id } of this.topology.pipelines) {
-            const section = document.getElementById(`pipeline-${id}`);
-            if (section) {
-                section.classList.toggle('hidden', !(id in pipelines));
+        } else {
+            // Show/hide pipeline sections based on presence in data
+            for (const { id } of this.topology.pipelines) {
+                const section = document.getElementById(`pipeline-${id}`);
+                if (section) {
+                    section.classList.toggle('hidden', !(id in pipelines));
+                }
             }
-        }
 
-        // Update each pipeline's services and queues
-        const at = this._sampleTime(data.timestamp);
-        for (const [pipelineName, pipelineData] of Object.entries(pipelines)) {
-            this.updateServices(pipelineName, pipelineData.services || []);
-            this.setPipelineDown(pipelineName, pipelineData.down === true);
-            this.setQueuesUnavailable(pipelineName, pipelineData.queues_available === false);
-            this.updateQueues(pipelineName, pipelineData.queues || [], at);
+            // Update each pipeline's services and queues
+            const at = this._sampleTime(data.timestamp);
+            for (const [pipelineName, pipelineData] of Object.entries(pipelines)) {
+                this.updateServices(pipelineName, pipelineData.services || []);
+                this.setPipelineDown(pipelineName, pipelineData.down === true);
+                this.setQueuesUnavailable(pipelineName, pipelineData.queues_available === false);
+                this.updateQueues(pipelineName, pipelineData.queues || [], at);
+            }
         }
 
         this.updatePlatform(data.platform || [], data.jobs || []);
@@ -1393,7 +1444,7 @@ class Dashboard {
         const label = document.getElementById('reading-age');
         if (label) {
             if (this.stale) label.textContent = this.lastReading ? `no new reading for ${ageText}` : `no reading for ${ageText}`;
-            else label.textContent = this.lastReading ? `updated ${ageText} ago` : '';
+            else label.textContent = this.lastReading ? `updated ${ageText} ago${this.polling ? ' · polling' : ''}` : '';
             label.dataset.stale = String(this.stale);
         }
         const board = document.getElementById('tab-overview');
@@ -1402,11 +1453,17 @@ class Dashboard {
         if (banner) {
             banner.hidden = !this.stale;
             if (!this.stale) banner.textContent = '';
+            else if (this.socketFailures >= SOCKET_FAILURES_BEFORE_HINT) {
+                const base = this.lastReading
+                    ? `No new reading for ${ageText}. The figures below are the reading from ${this.lastReading.timestamp ? new Date(this.lastReading.timestamp).toLocaleTimeString() : 'earlier'}, not live.`
+                    : (this.topologyFailed ? `The pipeline layout could not be loaded: ${this.topologyFailed}.` : `No reading has arrived for ${ageText}.`);
+                banner.textContent = `${base} ${SOCKET_HINT}`;
+            }
             else if (this.lastReading) {
                 const shown = this.lastReading.timestamp ? new Date(this.lastReading.timestamp).toLocaleTimeString() : 'earlier';
                 banner.textContent = `No new reading for ${ageText}. The figures below are the reading from ${shown}, not live.`;
             } else {
-                banner.textContent = `No reading has arrived for ${ageText}.`;
+                banner.textContent = this.topologyFailed ? `The pipeline layout could not be loaded: ${this.topologyFailed}.` : `No reading has arrived for ${ageText}.`;
             }
         }
     }
@@ -1503,11 +1560,41 @@ class Dashboard {
             }
             if (!response.ok) throw new Error(`topology request failed: ${response.status}`);
             this.renderTopology(await response.json());
+            if (this.topologyFailed) this.addLogEntry('The pipeline layout loaded again', 'info');
+            this.topologyFailed = false;
+            this._renderTopologyFailure();
+            this.updateAttention();
             return true;
-        } catch {
-            this.addLogEntry('Failed to fetch the pipeline topology', 'error');
+        } catch (error) {
+            // Every reading retries the route; the log says so once, and again when the cause
+            // changes or the route recovers, not every two seconds.
+            const cause = error instanceof TypeError ? 'the console could not be reached' : String(error.message || error);
+            if (this.topologyFailed !== cause) this.addLogEntry(`Failed to fetch the pipeline topology: ${cause}`, 'error');
+            this.topologyFailed = cause;
+            this._renderTopologyFailure();
+            this.updateAttention();
             return false;
         }
+    }
+
+    // With no layout the Overview says so, with the cause and a way to try again.
+    _renderTopologyFailure() {
+        const container = document.getElementById('pipelines');
+        if (!container) return;
+        if (this.topology || !this.topologyFailed) {
+            container.querySelector('[data-topology-failure]')?.remove();
+            return;
+        }
+        if (container.querySelector('[data-topology-failure]')) {
+            container.querySelector('[data-topology-cause]').textContent = this.topologyFailed;
+            return;
+        }
+        const retry = this._el('button', { cls: 'mx-retry', text: 'Retry', attrs: { type: 'button' } });
+        retry.addEventListener('click', () => this.ensureTopology());
+        container.prepend(this._el('div', { cls: 't-dim', attrs: { 'data-topology-failure': '', role: 'alert' } },
+            this._el('p', { text: 'The pipeline layout could not be read, so the pipelines are not drawn.' }),
+            this._el('p', { attrs: { 'data-topology-cause': '' }, text: this.topologyFailed }),
+            retry));
     }
 
     _el(tag, { cls, id, text, style, attrs } = {}, ...children) {
@@ -2635,7 +2722,9 @@ class Dashboard {
 
         // A quiet system is news too: say so, rather than collapse the log to nothing.
         if (this.activityLog.length === 0) {
-            container.replaceChildren(this._el('p', { cls: 't-dim log-empty', text: 'No events yet' }));
+            const down = this.attentionItems?.length || 0;
+            const note = down ? ` ${down} ${down === 1 ? 'item needs' : 'items need'} attention: see the bar above.` : '';
+            container.replaceChildren(this._el('p', { cls: 't-dim log-empty', text: `No changes since this page opened.${note}` }));
             return;
         }
         container.replaceChildren(
