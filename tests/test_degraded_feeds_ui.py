@@ -74,7 +74,9 @@ class TestDegradedFeedsUi:
 
         def something_down(route: Route) -> None:
             body = route.fetch().json()
-            body["databases"] = [{"name": "PostgreSQL", "status": "unhealthy", "connection_count": None, "size": None, "error": "refused the connection"}]
+            body["databases"] = [
+                {"name": "PostgreSQL", "status": "unhealthy", "connection_count": None, "size": None, "error": "refused the connection"}
+            ]
             route.fulfill(json=body)
 
         page.add_init_script(BLOCK_WEBSOCKET)
