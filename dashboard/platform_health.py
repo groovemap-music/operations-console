@@ -35,6 +35,7 @@ import httpx
 from pydantic import BaseModel, model_validator
 
 from dashboard import telemetry as console_telemetry
+from dashboard.datastore_errors import CANNOT_READ, classify_datastore_error
 from dashboard.url_redaction import is_ambiguous, redact_text, redact_url, scrub
 
 
@@ -435,14 +436,15 @@ def embeddings_silent(seconds: float) -> JobStatus:
 def embeddings_unreadable(error: BaseException | None) -> JobStatus:
     """The embeddings record could not be read with the console's connection.
 
-    The job is monitored, so this never says "not monitored here". A database error that carries an
-    SQLSTATE (no table, no grant) means PostgreSQL answered and refused the read; anything else means
-    it could not be reached.
+    The job is monitored, so this never says "not monitored here". The cause comes from the same
+    classifier as the datastore card, so the two never disagree; only a missing table or grant says so.
     """
     if error is None:
         detail = "record unreadable: the console has no PostgreSQL connection"
-    elif getattr(error, "sqlstate", None):
-        detail = "record unreadable: the console's database role cannot read the embeddings table"
     else:
-        detail = "record unreadable: PostgreSQL is not answering"
+        cause = classify_datastore_error(error)
+        if cause == CANNOT_READ:
+            detail = "record unreadable: the console's database role cannot read the embeddings table"
+        else:
+            detail = f"record unreadable: PostgreSQL {cause}"
     return JobStatus(name=EMBEDDINGS_JOB, monitored=True, unreadable=True, detail=detail)

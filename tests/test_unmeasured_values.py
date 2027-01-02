@@ -114,12 +114,12 @@ class TestPostgreSQL:
     def test_past_its_deadline_without_a_healthy_answer_it_has_no_connection_count(self) -> None:
         reading = Mock(answered=True, value=None, silent_for=Mock(return_value=60.0))
         reading.value = console.DatabaseInfo(name="PostgreSQL", status="unhealthy", connection_count=None, size=None, error="refused")
-        silent = console.DashboardApp._datastore_of(reading, "PostgreSQL")
+        silent = _app()._datastore_of(reading, "PostgreSQL")
         assert silent is not None
         assert (silent.status, silent.connection_count) == ("unhealthy", None)
 
         never = Mock(answered=False, value=None, silent_for=Mock(return_value=60.0))
-        never_read = console.DashboardApp._datastore_of(never, "PostgreSQL")
+        never_read = _app()._datastore_of(never, "PostgreSQL")
         assert never_read is not None
         assert (never_read.status, never_read.connection_count, never_read.size) == ("unhealthy", None, None)
 

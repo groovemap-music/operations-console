@@ -743,11 +743,31 @@ class TestJobs:
         assert embeddings.detail == "record unreadable: the console's database role cannot read the embeddings table"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("sqlstate", "detail"),
+        [
+            ("57P01", "record unreadable: PostgreSQL refused the connection"),
+            ("53300", "record unreadable: PostgreSQL has no free connections"),
+            ("57014", "record unreadable: PostgreSQL did not answer in time"),
+            ("22012", "record unreadable: PostgreSQL answered with an error; see the log"),
+        ],
+    )
+    async def test_the_job_gives_the_cause_the_card_gives_never_a_missing_grant_by_default(self, sqlstate: str, detail: str) -> None:
+        class Sql(RuntimeError):
+            pass
+
+        error = Sql("driver text")
+        error.sqlstate = sqlstate  # type: ignore[attr-defined]
+        app, _ = _app_reading(error=error)
+        embeddings = next(job for job in await app.get_job_status() if job.name == "embeddings")
+        assert embeddings.detail == detail
+
+    @pytest.mark.asyncio
     async def test_postgresql_not_answering_says_the_record_is_unreadable_not_not_monitored(self) -> None:
         app, _ = _app_reading(error=ConnectionError("Connection unavailable: reconnecting"))
         embeddings = next(job for job in await app.get_job_status() if job.name == "embeddings")
         assert (embeddings.monitored, embeddings.unreadable) == (True, True)
-        assert embeddings.detail == "record unreadable: PostgreSQL is not answering"
+        assert embeddings.detail == "record unreadable: PostgreSQL refused the connection"
         assert "not monitored" not in embeddings.detail
 
     @pytest.mark.asyncio

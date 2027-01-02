@@ -108,9 +108,12 @@ class RepeatFilter(logging.Filter):
         return True
 
 
-def install_repeat_filter(*logger_names: str) -> None:
-    """Attach one RepeatFilter to each named logger, once."""
-    for name in logger_names:
+def install_repeat_filter(*logger_names: str, prefix: str | None = None) -> None:
+    """Attach one RepeatFilter to each named logger, and to every existing logger under ``prefix``, once."""
+    names = list(logger_names)
+    if prefix is not None:
+        names += [name for name in list(logging.root.manager.loggerDict) if name == prefix or name.startswith(f"{prefix}.")]
+    for name in names:
         target = logging.getLogger(name)
         if not any(isinstance(existing, RepeatFilter) for existing in target.filters):
             target.addFilter(RepeatFilter())

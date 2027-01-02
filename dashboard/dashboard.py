@@ -42,7 +42,7 @@ from dashboard.admin_proxy import public_router as admin_public_router
 from dashboard.admin_proxy import router as admin_router
 from dashboard.catalog_contract import DISCOGS_EXCHANGE_PREFIX, MUSICBRAINZ_EXCHANGE_PREFIX
 from dashboard.config import get_config
-from dashboard.datastore_errors import NO_ANSWER, loggable_detail, plain_datastore_error
+from dashboard.datastore_errors import NO_ANSWER, classify_datastore_error, loggable_detail
 from dashboard.deep_links import router as deep_links_router
 from dashboard.events import EventDetector
 from dashboard.grafana_alerts import router as grafana_alerts_router
@@ -407,7 +407,7 @@ class DashboardApp:
         self._connected: set[str] = set()
         # A failing dependency is logged when it starts, changes cause, recovers, and as a counted reminder.
         self._outages = OutageLog(logger)
-        install_repeat_filter("common.postgres_resilient", "common.neo4j_resilient")
+        install_repeat_filter(prefix="common")
         self.update_task: asyncio.Task | None = None
         # One PostgreSQL connection serves both the datastore reading and the embeddings record.
         self._postgres_lock: asyncio.Lock | None = None
@@ -637,8 +637,7 @@ class DashboardApp:
             jobs=self._jobs_of(self._jobs_reading),
         )
 
-    @staticmethod
-    def _datastore_of(reading: Reading[Any], name: str) -> DatabaseInfo | None:
+    def _datastore_of(self, reading: Reading[Any], name: str) -> DatabaseInfo | None:
         """A datastore's reading: its last answer, or, past its deadline without one, "no answer for N s".
 
         The figures of the last answer are carried forward, so the board keeps the size it last
@@ -647,16 +646,23 @@ class DashboardApp:
         silent = reading.silent_for()
         last: DatabaseInfo | None = reading.value
         if reading.answered and silent < COLLECTOR_TIMEOUT_SECONDS:
+            if last is not None and last.status == "healthy":
+                self._outages.recovered(last.name)
             return last
         if reading.answered and last is None:
             return None  # the source reports no such datastore (Neo4j without a driver)
         healthy = last is not None and last.status == "healthy"
+        cause = last.error if last is not None and not healthy and last.error else NO_ANSWER
+        # A frozen datastore ends no read with an error, so its state change is logged here, once.
+        self._outages.failed(last.name if last is not None else name, cause)
         return DatabaseInfo(
             name=last.name if last is not None else name,
             status="unhealthy",
             connection_count=last.connection_count if last is not None and healthy else None,
             size=last.size if last is not None and healthy else None,
-            error=NO_ANSWER,  # steady: the seconds are in no_answer_seconds, so the message does not change every tick
+            # Steady: the cause a read last ended with stands until the datastore answers or a read ends with
+            # another; only a datastore with no known failure "did not answer". The seconds are in no_answer_seconds.
+            error=cause,
             answered_at=last.answered_at if last is not None else None,
             no_answer_seconds=round(silent, 1),
         )
@@ -876,7 +882,7 @@ class DashboardApp:
             except Exception as e:
                 poll.failed(e)
                 self._note_reachable("PostgreSQL", False)
-                cause = plain_datastore_error(e)
+                cause = classify_datastore_error(e)
                 self._outages.failed("PostgreSQL", cause, loggable_detail(e))
                 return DatabaseInfo(
                     name="PostgreSQL", status="unhealthy", connection_count=None, size=None, error=cause, answered_at=datetime.now(UTC)
@@ -934,7 +940,7 @@ class DashboardApp:
             except Exception as e:
                 poll.failed(e)
                 self._note_reachable("Neo4j", False)
-                cause = plain_datastore_error(e)
+                cause = classify_datastore_error(e)
                 self._outages.failed("Neo4j", cause, loggable_detail(e))
                 return DatabaseInfo(name="Neo4j", status="unhealthy", connection_count=None, size=None, error=cause, answered_at=datetime.now(UTC))
 
