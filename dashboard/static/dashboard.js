@@ -821,7 +821,9 @@ class Dashboard {
         }
         if (!response.ok) throw new Error(`ticket request failed: ${response.status}`);
         const body = await response.json();
-        return body.ticket || null;
+        // A 200 without a ticket is a failed request, not a refusal: the caller retries it on the backoff.
+        if (!body.ticket) throw new Error('ticket response carried no ticket');
+        return body.ticket;
     }
 
     async initializeWebSocket() {
@@ -831,6 +833,7 @@ class Dashboard {
             return;
         }
         this.connecting = true;
+        const session = this.session;
         let ticket;
         try {
             ticket = await this._fetchTicket();
@@ -840,6 +843,12 @@ class Dashboard {
             this.connecting = false;
         }
         if (!this.active) return;
+        // The session changed while the request was out (signed out and in again): the answer
+        // belongs to the old one, so ask again for the new one instead of dropping the feed.
+        if (this.session !== session) {
+            this.initializeWebSocket();
+            return;
+        }
         if (ticket === null) return;  // admin.js is re-checking the session
         if (ticket === undefined) {
             this.updateConnectionStatus('disconnected');

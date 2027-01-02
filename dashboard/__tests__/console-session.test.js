@@ -84,6 +84,9 @@ document.addEventListener = (type, listener, options) => {
 
 let classes;
 let events;
+// A dashboard a test leaves running keeps its timers after the test: on the real clock one could
+// fire during a later test and open a socket that test counts. afterEach stops every one.
+const startedDashboards = [];
 
 beforeEach(() => {
     document.body.innerHTML = shellBody;
@@ -98,6 +101,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    for (const dashboard of startedDashboards.splice(0)) dashboard.stop();
     vi.useRealTimers();
     for (const [type, listener, options] of addedListeners.splice(0)) {
         document.removeEventListener(type, listener, options);
@@ -625,6 +629,7 @@ describe('dashboard.js reads only inside a session', () => {
     function startedDashboard(routes) {
         const fetchMock = installFetch(routes);
         const dashboard = new classes.Dashboard();
+        startedDashboards.push(dashboard);
         return { dashboard, fetchMock };
     }
 
@@ -732,15 +737,51 @@ describe('dashboard.js reads only inside a session', () => {
             socket.serverClose(4503);
             const before = FakeWebSocket.instances.length;
             let waited = 0;
-            while (FakeWebSocket.instances.length === before) {
+            while (FakeWebSocket.instances.length === before && waited <= 61000) {
                 await vi.advanceTimersByTimeAsync(1000);
                 waited += 1000;
             }
+            expect(FakeWebSocket.instances.length, `no reconnect was scheduled within ${waited} ms of close ${attempt + 1}`).toBe(before + 1);
             waits.push(waited);
         }
 
         expect(waits).toEqual([5000, 10000, 20000, 40000, 60000, 60000]);
         expect(events.map((event) => event.name)).not.toContain('console:session-check');
+    });
+
+    it('reconnects on the backoff when the ticket answer carries no ticket', async () => {
+        vi.useFakeTimers();
+        let issued = 0;
+        const { dashboard } = startedDashboard({
+            '/api/metrics': () => jsonResponse(200, { pipelines: {}, databases: [] }),
+            '/api/ws-ticket': () => (issued++ === 0 ? jsonResponse(200, {}) : jsonResponse(200, { ticket: 't2' })),
+        });
+        dashboard.start(1);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(FakeWebSocket.instances).toHaveLength(0);
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(FakeWebSocket.instances).toHaveLength(1);
+    });
+
+    it('asks again for the new session when it was signed out and in while a ticket was pending', async () => {
+        vi.useFakeTimers();
+        const pending = [];
+        const { dashboard } = startedDashboard({
+            '/api/metrics': () => jsonResponse(200, { pipelines: {}, databases: [] }),
+            '/api/ws-ticket': () => new Promise((resolve) => pending.push(resolve)),
+        });
+        dashboard.start(1);
+        await vi.advanceTimersByTimeAsync(0);
+        dashboard.stop();
+        dashboard.start(2);
+        await vi.advanceTimersByTimeAsync(0);
+        pending[0](jsonResponse(401, { reason: 'expired' }));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(pending).toHaveLength(2);
+        pending[1](jsonResponse(200, { ticket: 't2' }));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(FakeWebSocket.instances).toHaveLength(1);
+        expect(FakeWebSocket.instances[0].url).toContain('ticket=t2');
     });
 
     it('resets the backoff once a socket delivers data', async () => {
