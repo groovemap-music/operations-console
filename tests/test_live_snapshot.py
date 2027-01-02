@@ -115,7 +115,7 @@ class TestASilentDatastore:
         assert elapsed < DEADLINE + 0.5
         postgres = _database(metrics, "PostgreSQL")
         assert postgres.status == "unhealthy"
-        assert postgres.error is not None and postgres.error.startswith("no answer for ")
+        assert postgres.error == "did not answer"  # one steady message; the seconds are in no_answer_seconds
         assert postgres.no_answer_seconds is not None and postgres.no_answer_seconds >= DEADLINE - 0.01
         assert postgres.answered_at is None  # it never answered, so there are no figures to carry
         # Everything else in the snapshot is fresh.
@@ -124,7 +124,8 @@ class TestASilentDatastore:
         assert ("postgres", "unhealthy") in [(s.name, s.status) for s in metrics.platform]
         # The embeddings record waits on the same connection; it says so instead of holding the snapshot.
         embeddings = next(job for job in metrics.jobs if job.name == ph.EMBEDDINGS_JOB)
-        assert embeddings.detail.startswith("no answer from PostgreSQL for ")
+        assert embeddings.detail.startswith("record unreadable: PostgreSQL has not answered for ")
+        assert embeddings.unreadable
 
     @pytest.mark.asyncio
     async def test_its_last_answer_is_carried_forward_marked_with_how_long_it_has_been_silent(self) -> None:
@@ -148,7 +149,7 @@ class TestASilentDatastore:
         assert (reading.size, reading.connection_count) == ("2.00 GB", 7)  # the figures of the last answer
         assert reading.answered_at == first.answered_at  # and when they were read
         assert reading.no_answer_seconds is not None and reading.no_answer_seconds >= DEADLINE
-        assert reading.error == f"no answer for {reading.no_answer_seconds:.0f} s"
+        assert reading.error == "did not answer"
 
     @pytest.mark.asyncio
     async def test_it_is_asked_once_and_not_again_every_cycle(self) -> None:

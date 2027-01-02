@@ -1815,7 +1815,7 @@ class Dashboard {
             const when = job.last_run ? ` · ${new Date(job.last_run).toLocaleString()}` : '';
             return this._el('li', { id: `job-${job.name}`, cls: 'ph-row', attrs: { 'data-monitored': String(job.monitored), 'data-service': job.name } },
                 this._el('span', { cls: 'ph-name', text: job.name }),
-                this._el('span', { cls: `ph-badge ${job.monitored ? 'ph-ok' : 'ph-unknown'}`, text: job.monitored ? (job.outcome ? 'Last run' : 'No run') : 'Not monitored' }),
+                this._el('span', { cls: `ph-badge ${job.monitored && !job.unreadable ? 'ph-ok' : 'ph-unknown'}`, text: job.unreadable ? 'Unreadable' : job.monitored ? (job.outcome ? 'Last run' : 'No run') : 'Not monitored' }),
                 this._el('span', { cls: 'ph-detail', text: job.monitored ? `${job.detail}${when}` : job.detail }));
         }));
     }
@@ -2599,6 +2599,19 @@ class Dashboard {
         else badge.removeAttribute('title');
     }
 
+    // Under a datastore's figures, when it is not answering: when they were read, or why there are none.
+    _datastoreFiguresNote(note, db) {
+        if (!note) return;
+        const hasFigures = Boolean(db.size) || db.connection_count != null;
+        let text = '';
+        if (db.status !== 'healthy') {
+            if (hasFigures && db.answered_at) text = `Figures as of ${new Date(db.answered_at).toLocaleTimeString()}, the last time ${db.name} answered.`;
+            else if (db.error) text = `${db.name} ${db.error}.`;
+        }
+        note.textContent = text;
+        note.hidden = text === '';
+    }
+
     updateDatabases(databases) {
         databases.forEach(db => {
             const key = db.name.toLowerCase();
@@ -2609,6 +2622,7 @@ class Dashboard {
                 const relsEl  = document.getElementById('neo4j-relationships');
 
                 this._datastoreBadge(badge, db);
+                this._datastoreFiguresNote(document.getElementById('neo4j-figures-note'), db);
 
                 if (nodesEl && relsEl) {
                     // A datastore that stopped answering keeps the figures it last gave; the badge says so.
@@ -2635,6 +2649,7 @@ class Dashboard {
                 const sizeEl = document.getElementById('postgresql-size');
 
                 this._datastoreBadge(badge, db);
+                this._datastoreFiguresNote(document.getElementById('postgresql-figures-note'), db);
                 if (connEl) connEl.textContent = db.connection_count != null ? db.connection_count.toString() : '—';
                 if (sizeEl) sizeEl.textContent = db.size || '—';
             }

@@ -18,6 +18,9 @@ import logging
 import time
 from typing import TYPE_CHECKING
 
+from dashboard.datastore_errors import loggable_detail
+from dashboard.outage_log import OutageLog
+
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
@@ -39,6 +42,8 @@ class Reading[T]:
         self.answered = False
         self.answered_at: float | None = None
         self._waiting_since: float | None = None
+        # A source that keeps failing is logged when it starts, changes cause, recovers, and as a counted reminder.
+        self._outages = OutageLog(logger)
 
     @property
     def in_flight(self) -> asyncio.Task[T] | None:
@@ -69,8 +74,9 @@ class Reading[T]:
             return
         error = task.exception()
         if error is not None:
-            logger.warning("⚠️ Reading %s failed: %s", self.name, error or type(error).__name__)
+            self._outages.failed(f"Reading {self.name}", type(error).__name__, loggable_detail(error) or None)
             return
+        self._outages.recovered(f"Reading {self.name}")
         self.value = task.result()
         self.answered = True
         self.answered_at = self._clock()

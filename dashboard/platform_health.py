@@ -35,6 +35,7 @@ import httpx
 from pydantic import BaseModel, model_validator
 
 from dashboard import telemetry as console_telemetry
+from dashboard.datastore_errors import CANNOT_READ, classify_datastore_error
 from dashboard.url_redaction import is_ambiguous, redact_text, redact_url, scrub
 
 
@@ -121,6 +122,9 @@ class JobStatus(BaseModel):
     detail: str
     last_run: datetime | None = None
     dump_id: str | None = None
+    # True when the job is monitored but its record could not be read right now (PostgreSQL not
+    # answering, or no grant): a different thing from a job this console does not monitor.
+    unreadable: bool = False
 
 
 @dataclass(frozen=True)
@@ -424,9 +428,23 @@ def embeddings_job(row: tuple[str, date, datetime] | None) -> JobStatus:
 
 def embeddings_silent(seconds: float) -> JobStatus:
     """The embeddings record has been asked for and PostgreSQL has not answered yet."""
-    return JobStatus(name=EMBEDDINGS_JOB, monitored=False, detail=f"no answer from PostgreSQL for {seconds:.0f} s")
+    return JobStatus(
+        name=EMBEDDINGS_JOB, monitored=True, unreadable=True, detail=f"record unreadable: PostgreSQL has not answered for {seconds:.0f} s"
+    )
 
 
-def embeddings_unreadable() -> JobStatus:
-    """The embeddings record could not be read with the console's connection (no table, no grant, no database)."""
-    return JobStatus(name=EMBEDDINGS_JOB, monitored=False, detail=NOT_MONITORED)
+def embeddings_unreadable(error: BaseException | None) -> JobStatus:
+    """The embeddings record could not be read with the console's connection.
+
+    The job is monitored, so this never says "not monitored here". The cause comes from the same
+    classifier as the datastore card, so the two never disagree; only a missing table or grant says so.
+    """
+    if error is None:
+        detail = "record unreadable: the console has no PostgreSQL connection"
+    else:
+        cause = classify_datastore_error(error)
+        if cause == CANNOT_READ:
+            detail = "record unreadable: the console's database role cannot read the embeddings table"
+        else:
+            detail = f"record unreadable: PostgreSQL {cause}"
+    return JobStatus(name=EMBEDDINGS_JOB, monitored=True, unreadable=True, detail=detail)

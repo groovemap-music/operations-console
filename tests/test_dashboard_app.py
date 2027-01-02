@@ -1,6 +1,7 @@
 """Unit tests for the DashboardApp class."""
 
 import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -854,15 +855,15 @@ class TestDashboardAppDataCollection:
             pytest.param(Exception("boom"), id="unexpected-error"),
         ],
     )
-    async def test_get_queue_info_scrape_failure_is_unavailable_and_warns(self, failure: Any) -> None:
+    async def test_get_queue_info_scrape_failure_is_unavailable_and_warns(self, failure: Any, caplog: pytest.LogCaptureFixture) -> None:
         """A failed scrape is None (unavailable) with a warning, never an empty list."""
         app = self._queue_app()
         client = self._scrape(*failure) if isinstance(failure, tuple) else self._scrape(failure)
 
-        with patch("httpx.AsyncClient", return_value=client), patch("dashboard.dashboard.logger") as mock_logger:
+        with patch("httpx.AsyncClient", return_value=client), caplog.at_level(logging.WARNING, logger="dashboard.dashboard"):
             assert await app.get_queue_info("groovemap") is None
 
-        mock_logger.warning.assert_called_once()
+        assert [r.levelno for r in caplog.records if r.name == "dashboard.dashboard"] == [logging.WARNING]
 
     @pytest.mark.asyncio
     async def test_collect_all_metrics_marks_failed_scrape_unavailable(self) -> None:
@@ -1084,7 +1085,7 @@ class TestDashboardAppDataCollection:
             assert len(databases) == 1
             assert databases[0].name == "PostgreSQL"
             assert databases[0].status == "unhealthy"
-            assert "Connection failed" in databases[0].error
+            assert databases[0].error == "refused the connection"  # plain words; the driver text is in the log
 
     @pytest.mark.asyncio
     async def test_get_database_info_neo4j_error(self) -> None:
@@ -1126,7 +1127,7 @@ class TestDashboardAppDataCollection:
             assert databases[0].status == "healthy"
             assert databases[1].name == "Neo4j"
             assert databases[1].status == "unhealthy"
-            assert "Neo4j connection failed" in databases[1].error
+            assert databases[1].error == "refused the connection"
 
     @pytest.mark.asyncio
     async def test_get_database_info_neo4j_apoc_not_installed(self) -> None:

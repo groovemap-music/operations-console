@@ -726,11 +726,49 @@ class TestJobs:
         assert "discogs-2026-09 (2026-09-01)" in jobs["embeddings"].detail
 
     @pytest.mark.asyncio
-    async def test_jobs_with_no_readable_record_say_so(self) -> None:
-        app, _ = _app_reading(error=RuntimeError('permission denied for table "artist_embeddings"'))
+    async def test_jobs_the_console_does_not_monitor_say_so(self) -> None:
+        app, _ = _app_reading(None)
         jobs = {job.name: job for job in await app.get_job_status()}
-        for name in ("schema-init", "rabbitmq-dlq-policy-init", "embeddings"):
+        for name in ("schema-init", "rabbitmq-dlq-policy-init"):
             assert (jobs[name].monitored, jobs[name].detail) == (False, "not monitored here")
+
+    @pytest.mark.asyncio
+    async def test_a_record_refused_by_the_role_says_so_not_not_monitored(self) -> None:
+        class NoGrant(RuntimeError):
+            sqlstate = "42501"
+
+        app, _ = _app_reading(error=NoGrant('permission denied for table "artist_embeddings"'))
+        embeddings = next(job for job in await app.get_job_status() if job.name == "embeddings")
+        assert (embeddings.monitored, embeddings.unreadable) == (True, True)
+        assert embeddings.detail == "record unreadable: the console's database role cannot read the embeddings table"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("sqlstate", "detail"),
+        [
+            ("57P01", "record unreadable: PostgreSQL refused the connection"),
+            ("53300", "record unreadable: PostgreSQL has no free connections"),
+            ("57014", "record unreadable: PostgreSQL did not answer in time"),
+            ("22012", "record unreadable: PostgreSQL answered with an error; see the log"),
+        ],
+    )
+    async def test_the_job_gives_the_cause_the_card_gives_never_a_missing_grant_by_default(self, sqlstate: str, detail: str) -> None:
+        class Sql(RuntimeError):
+            pass
+
+        error = Sql("driver text")
+        error.sqlstate = sqlstate  # type: ignore[attr-defined]
+        app, _ = _app_reading(error=error)
+        embeddings = next(job for job in await app.get_job_status() if job.name == "embeddings")
+        assert embeddings.detail == detail
+
+    @pytest.mark.asyncio
+    async def test_postgresql_not_answering_says_the_record_is_unreadable_not_not_monitored(self) -> None:
+        app, _ = _app_reading(error=ConnectionError("Connection unavailable: reconnecting"))
+        embeddings = next(job for job in await app.get_job_status() if job.name == "embeddings")
+        assert (embeddings.monitored, embeddings.unreadable) == (True, True)
+        assert embeddings.detail == "record unreadable: PostgreSQL refused the connection"
+        assert "not monitored" not in embeddings.detail
 
     @pytest.mark.asyncio
     async def test_an_empty_table_is_monitored_but_has_no_run(self) -> None:
@@ -746,8 +784,8 @@ class TestJobs:
         assert app.postgres_conn.get_connection.await_count == 1  # type: ignore[union-attr]
 
     @pytest.mark.asyncio
-    async def test_without_a_database_connection_the_embeddings_job_is_not_monitored(self) -> None:
+    async def test_without_a_database_connection_the_embeddings_record_is_unreadable(self) -> None:
         with patch("dashboard.dashboard.get_config", return_value=Mock()):
             app = console.DashboardApp()
         embeddings = next(job for job in await app.get_job_status() if job.name == "embeddings")
-        assert embeddings.monitored is False
+        assert (embeddings.monitored, embeddings.unreadable) == (True, True)
