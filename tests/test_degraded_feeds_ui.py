@@ -6,6 +6,8 @@ connect, and does not present an empty event log as all well.
 """
 # mypy: disable-error-code="no-untyped-def"
 
+import re
+
 import pytest
 from playwright.sync_api import Page, Route, expect
 
@@ -61,8 +63,31 @@ class TestDegradedFeedsUi:
         assert len(metrics) >= 3
 
     def test_empty_event_log_does_not_read_as_all_well_while_items_are_down(self, page: Page, test_server: None) -> None:
+        # The fake API always answers the audit log with an entry, and the empty text shows only until
+        # that answer is drawn. Answer it with no entries, so the empty log is the settled state, and
+        # hold the assertion until the answer has gone out.
+        audited: list[str] = []
+
+        def no_entries(route: Route) -> None:
+            audited.append(route.request.url)
+            route.fulfill(status=200, content_type="application/json", body='{"entries": [], "total": 0}')
+
+        def something_down(route: Route) -> None:
+            body = route.fetch().json()
+            body["databases"] = [
+                {"name": "PostgreSQL", "status": "unhealthy", "connection_count": None, "size": None, "error": "refused the connection"}
+            ]
+            route.fulfill(json=body)
+
+        page.add_init_script(BLOCK_WEBSOCKET)
+        page.route("**/admin/api/audit-log*", no_entries)
+        page.route("**/api/metrics", something_down)
         sign_in(page)
-        expect(page.locator("#activityLog .log-empty")).to_contain_text("No changes since this page opened", timeout=10000)
+        expect(page.locator("#attention-summary")).not_to_have_text("Nothing needs attention", timeout=20000)
+        empty = page.locator("#activityLog .log-empty")
+        expect(empty).to_contain_text("No changes since this page opened", timeout=20000)
+        expect(empty).to_contain_text(re.compile(r"\d+ items? needs? attention: see the bar above\."))
+        assert audited, "the audit log was never asked for"
 
     def test_frozen_collector_goes_stale_even_while_polling(self, page: Page, test_server: None) -> None:
         """Every poll answers the same snapshot, so the board must age and say so, not read 'updated 1s ago'."""

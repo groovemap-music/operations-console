@@ -448,6 +448,9 @@
            onto another line instead of squeezing four cards past the card's edge. */
         #user-summary-cards, #sync-activity-cards { flex-wrap: wrap; }
         #user-summary-cards .stat-card, #sync-activity-cards .stat-card { min-width: 120px; }
+        /* Extraction Analysis cards carry field names such as processing_phase, one unbreakable word wider than a
+           narrow card. Let the word break inside its card instead of reaching past the page edge. */
+        #ea-pipeline-cards .stat-card, #ea-skipped-cards .stat-card, #ea-entity-cards .stat-card, #ea-media-mapping-cards .stat-card { overflow-wrap: anywhere; }
         /* Every card header row and its control group wrap onto another line rather than push the
            page wider than a phone: the title keeps its line and the controls drop beneath it. */
         .card-head, .card-head-controls { flex-wrap: wrap; gap: 8px 12px; }

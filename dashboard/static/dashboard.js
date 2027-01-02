@@ -24,6 +24,9 @@ const METRICS_FALLBACK_MS = 5000;
 // Failed connections in a row after which the banner names the likely cause.
 // A poll that has not answered by then is dropped, so the next one can go.
 const METRICS_POLL_TIMEOUT_MS = 4000;
+// A ticket request that is never answered (a proxy holding it, a slept laptop, a half-open
+// connection) must not keep the feed from reconnecting: it fails and retries on the backoff.
+const TICKET_TIMEOUT_MS = 10000;
 const SOCKET_FAILURES_BEFORE_HINT = 2;
 const SOCKET_HINT = 'The live feed cannot connect; check that the proxy forwards /ws.';
 
@@ -789,6 +792,11 @@ class Dashboard {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;
         }
+        // A ticket request still out belongs to the session that is over: drop it, so the next
+        // session starts its own at once instead of waiting behind it.
+        this.ticketAbort?.abort();
+        this.ticketAbort = null;
+        this.connecting = false;
         const socket = this.ws;
         this.ws = null;
         if (socket) {
@@ -813,15 +821,27 @@ class Dashboard {
 
     // The socket authenticates with a ticket, never the cookie, so each connection first trades
     // the cookie session for a single-use ticket (valid 30 s) and presents it as `/ws?ticket=...`.
-    async _fetchTicket() {
-        const response = await fetch('/api/ws-ticket', { method: 'POST', headers: this._consoleHeaders(), cache: 'no-store' });
-        if (response.status === 401) {
-            this.requestSessionCheck();
-            return null;
-        }
-        if (!response.ok) throw new Error(`ticket request failed: ${response.status}`);
-        const body = await response.json();
-        return body.ticket || null;
+    async _fetchTicket(signal) {
+        // The timeout covers the whole exchange, body included. The race makes it hold for a
+        // fetch that ignores the signal, so the caller is never left waiting.
+        const aborted = new Promise((_, reject) => {
+            signal.addEventListener('abort', () => reject(new Error('ticket request timed out')), { once: true });
+        });
+        aborted.catch(() => {});
+        const exchange = (async () => {
+            const response = await fetch('/api/ws-ticket', { method: 'POST', headers: this._consoleHeaders(), cache: 'no-store', signal });
+            if (response.status === 401) {
+                this.requestSessionCheck();
+                return null;
+            }
+            if (!response.ok) throw new Error(`ticket request failed: ${response.status}`);
+            const body = await response.json();
+            // A 200 without a ticket is a failed request, not a refusal: the caller retries it on the backoff.
+            if (!body.ticket) throw new Error('ticket response carried no ticket');
+            return body.ticket;
+        })();
+        exchange.catch(() => {});
+        return Promise.race([exchange, aborted]);
     }
 
     async initializeWebSocket() {
@@ -831,15 +851,33 @@ class Dashboard {
             return;
         }
         this.connecting = true;
+        const session = this.session;
+        const abort = new AbortController();
+        this.ticketAbort = abort;
+        const timeout = setTimeout(() => abort.abort(), TICKET_TIMEOUT_MS);
         let ticket;
+        let current = false;
         try {
-            ticket = await this._fetchTicket();
+            ticket = await this._fetchTicket(abort.signal);
         } catch {
             ticket = undefined;
         } finally {
-            this.connecting = false;
+            clearTimeout(timeout);
+            // stop() releases a request it abandons; only the current one clears the flag.
+            current = this.ticketAbort === abort;
+            if (current) {
+                this.ticketAbort = null;
+                this.connecting = false;
+            }
         }
+        if (!current) return;  // stop() abandoned this request: the session it was for is over
         if (!this.active) return;
+        // The session changed while the request was out (signed out and in again): the answer
+        // belongs to the old one, so ask again for the new one instead of dropping the feed.
+        if (this.session !== session) {
+            this.initializeWebSocket();
+            return;
+        }
         if (ticket === null) return;  // admin.js is re-checking the session
         if (ticket === undefined) {
             this.updateConnectionStatus('disconnected');
