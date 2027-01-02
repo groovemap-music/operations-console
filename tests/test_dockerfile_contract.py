@@ -107,3 +107,9 @@ def test_browser_recipes_build_the_gitignored_stylesheet_first() -> None:
     for recipe in ("e2e-setup", "e2e"):
         header = next(line for line in JUSTFILE.splitlines() if line.startswith(f"{recipe}:"))
         assert "web-build" in header.split(":", 1)[1].split()
+
+
+def test_healthcheck_follows_the_port_setting() -> None:
+    healthcheck = next(line for line in _instructions() if line.startswith("HEALTHCHECK "))
+    assert "os.environ.get('PORT')" in healthcheck
+    assert "'8003'" in healthcheck

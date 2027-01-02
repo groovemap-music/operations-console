@@ -41,7 +41,7 @@ from dashboard.admin_proxy import configure as configure_admin_proxy
 from dashboard.admin_proxy import public_router as admin_public_router
 from dashboard.admin_proxy import router as admin_router
 from dashboard.catalog_contract import DISCOGS_EXCHANGE_PREFIX, MUSICBRAINZ_EXCHANGE_PREFIX
-from dashboard.config import get_config
+from dashboard.config import get_config, listen_address
 from dashboard.datastore_errors import NO_ANSWER, classify_datastore_error, loggable_detail
 from dashboard.deep_links import router as deep_links_router
 from dashboard.events import EventDetector
@@ -1417,12 +1417,13 @@ app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="static")
 
 def main() -> None:  # pragma: no cover
     """Entry point for the GrooveMap operations-console service."""
+    host, port = listen_address(os.environ)
     _configure_logging()
     print(STARTUP_BANNER)
     uvicorn.run(
         "dashboard.dashboard:app",
-        host="0.0.0.0",  # noqa: S104  # nosec B104
-        port=8003,
+        host=host,
+        port=port,
         reload=False,
         server_header=False,
         log_level=os.getenv("LOG_LEVEL", "INFO").lower(),

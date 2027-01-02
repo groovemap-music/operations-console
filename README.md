@@ -53,7 +53,7 @@ The stable repository interface is:
 
 ## Runtime
 
-The service listens on port 8003. In production the deployment repository supplies its RabbitMQ, Neo4j, PostgreSQL, and catalog API connections; credentials come from its secret mechanism and are never committed here. The container runs the same `operations-console` entry point and writes logs to `/logs/dashboard.log`; when that path is not writable (a local run without `/logs`), logging stays on the console with one warning. Set `LOG_FILE` to choose another path, or empty to disable the file. The exact environment and `_FILE` interfaces are listed in the [configuration guide](docs/configuration.md).
+The service listens on `0.0.0.0:8003` by default; set `HOST` and `PORT` to change that (for example `PORT=8010 uv run operations-console`). In production the deployment repository supplies its RabbitMQ, Neo4j, PostgreSQL, and catalog API connections; credentials come from its secret mechanism and are never committed here. The container runs the same `operations-console` entry point and writes logs to `/logs/dashboard.log`; when that path is not writable (a local run without `/logs`), logging stays on the console with one warning. Set `LOG_FILE` to choose another path, or empty to disable the file. The exact environment and `_FILE` interfaces are listed in the [configuration guide](docs/configuration.md).
 
 The container build injects its full Git revision into both the OCI metadata and the console's visible source/legal link. A released console therefore links to the corresponding source tree for the exact running revision. Dependency and first-party trademark notices are recorded in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [NOTICE](NOTICE).
 
