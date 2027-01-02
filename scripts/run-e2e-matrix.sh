@@ -3,6 +3,15 @@ set -uo pipefail
 
 projects=(chromium firefox webkit iphone ipad)
 
+# The pages link dashboard/static/tailwind.css, which is gitignored and only built by `just web-build`.
+# Without it every layout and theme test fails, so stop before any browser starts. The folder is
+# resolved from this script, not the working directory; GROOVEMAP_E2E_STATIC_DIR overrides it for tests.
+static_dir="${GROOVEMAP_E2E_STATIC_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/dashboard/static}"
+if [[ ! -s "${static_dir}/tailwind.css" ]]; then
+  echo "${static_dir}/tailwind.css is missing or empty: run 'just web-build' before the browser tests" >&2
+  exit 2
+fi
+
 # E2E_PROJECT narrows the run to that one project. CI sets it when each browser project has its own
 # job (e2e-matrix: true in .github/workflows/ci.yml). Unset or empty, every project runs in turn, as
 # `just e2e` does locally.

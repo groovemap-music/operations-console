@@ -20,7 +20,10 @@ JavaScript vulnerability audits.
 
 CI runs with `e2e-matrix: true`, so each browser project has its own "Browser E2E (<project>)" job instead of
 sharing one job's 45-minute limit with the other four. That job sets `E2E_PROJECT` to its project, runs
-`just setup`, `e2e-setup`, `e2e-instrument`, `e2e-run` and `e2e-post`, and both commands that matter honour it:
+`just setup`, `e2e-setup`, `e2e-instrument`, `e2e-run` and `e2e-post`. `e2e-setup` depends on `web-build`, because
+`dashboard/static/tailwind.css` is gitignored and a matrix job runs no other build step: without it the pages
+load unstyled and every layout and theme test fails. `scripts/run-e2e-matrix.sh` also stops with status 2,
+before any browser starts, when that file is missing or empty. Both commands honour `E2E_PROJECT`:
 
 - `scripts/run-e2e-matrix.sh` runs exactly that project, and exits with status 2 for any name that is not one
   of the five. Unset or empty, it runs all five in turn, as `just e2e` does locally.

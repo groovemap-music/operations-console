@@ -99,3 +99,11 @@ def test_release_platform_jobs_stage_every_build_context_input() -> None:
     }
     assert re.search(r"(?m)^prepare-image: build prepare-runtime-wheel$", JUSTFILE)
     assert "prepare-image-command: just prepare-image\n" in RELEASE_WORKFLOW
+
+
+def test_browser_recipes_build_the_gitignored_stylesheet_first() -> None:
+    # A matrix browser job runs e2e-setup but never `just build`; without web-build
+    # index.html asks for a tailwind.css that a clean checkout does not have.
+    for recipe in ("e2e-setup", "e2e"):
+        header = next(line for line in JUSTFILE.splitlines() if line.startswith(f"{recipe}:"))
+        assert "web-build" in header.split(":", 1)[1].split()

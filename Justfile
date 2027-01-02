@@ -71,7 +71,8 @@ js-test: web-dependencies
 coverage: test web-dependencies
     npm run test:coverage
 
-e2e-setup:
+# Builds the stylesheet first: it is gitignored, and a matrix browser job runs no other build step.
+e2e-setup: web-build
     uv run playwright install --with-deps chromium firefox webkit
 
 e2e-instrument:
@@ -83,7 +84,7 @@ e2e-run:
 e2e-post:
     node scripts/finalize-e2e-coverage.mjs
 
-e2e:
+e2e: web-build
     bash scripts/e2e-with-coverage.sh
 
 web-build: web-dependencies
