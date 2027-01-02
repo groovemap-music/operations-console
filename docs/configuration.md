@@ -66,7 +66,8 @@ Publish and ack rates are not broker-reported values: the Prometheus plugin expo
 History is read from VictoriaMetrics, not catalog-api's PostgreSQL samples. Queue depth, ready, unacked and consumers come from the per-object `rabbitmq_queue_*` series on the broker's `/metrics`; publish and ack rates come from `rate()` over `rabbitmq_detailed_queue_exchange_messages_published_total` and `rabbitmq_detailed_queue_messages_acked_total`, which the broker exposes only on `/metrics/detailed`, so publish and ack history needs the deployment's `rabbitmq-detailed` collector scrape job (`/metrics/detailed`, families `queue_delivery_metrics` and `queue_exchange_metrics`). Without it the rate tiles read "No rate data" rather than 0/s. Service availability and response time come from `groovemap_console_poll_duration_seconds{target,outcome}`, endpoint latency from `http_server_request_duration_seconds`. One time-range control drives both history tabs.
 
 The console parses `CACHE_WARMING_ENABLED` and `CACHE_WEBHOOK_SECRET` for configuration
-compatibility. Current dashboard code does not open a Valkey client or perform cache warming;
+compatibility. `CACHE_WARMING_ENABLED` (default `true`) accepts `true`/`1`/`yes`/`on` and `false`/`0`/`no`/`off`;
+any other value stops start-up with a message naming the variable. Current dashboard code does not open a Valkey client or perform cache warming;
 the admin storage panel displays measurements supplied by `catalog-api`.
 
 ## Grafana alerts
